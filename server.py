@@ -6,11 +6,12 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 from align_and_mux import (
@@ -23,20 +24,29 @@ from align_and_mux import (
     parse_flylog,
     probe_video_info,
 )
-from web_fetcher import fetch_audio_studio_wav, fetch_fpvsound_wav
+from audio_synth import (
+    get_audio_presets_schema,
+    synthesize_from_bbl,
+    synthesize_from_flylog,
+)
+from bbl_parser import parse_bbl
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
 CACHE_DIR = os.path.join(BASE_DIR, ".cache")
+PREVIEW_DIR = os.path.join(CACHE_DIR, "previews")
 os.makedirs(CACHE_DIR, exist_ok=True)
+os.makedirs(PREVIEW_DIR, exist_ok=True)
 
 MAX_STORED_JOBS = 20
+MAX_PREVIEW_FILES = 6
 FIXED_RESPONSE_COMP_MS = 20.0
 
 JOBS: Dict[str, Dict] = {}
 JOBS_LOCK = threading.Lock()
 TK_LOCK = threading.Lock()
 PIPELINE_LOCK = threading.Lock()
+PREVIEW_LOCK = threading.Lock()
 
 
 def _fmt_exc(e: Exception) -> str:
@@ -78,7 +88,6 @@ def _pick_dialog(mode: str, title: str = "", filetypes=None):
 
 
 def _parse_dji_filename_ts(name: str) -> Optional[float]:
-    # DJI_20261221154905_0003_D.MP4 -> local epoch seconds
     m = re.search(r"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", name)
     if not m:
         return None
@@ -90,7 +99,6 @@ def _parse_dji_filename_ts(name: str) -> Optional[float]:
 
 
 def _parse_dji_filename_seq(name: str) -> Optional[int]:
-    # DJI_20261007165836_0031_D.MP4 -> 31
     m = re.search(r"DJI_\d{14}_(\d{4})_", name, re.I)
     if not m:
         return None
@@ -101,7 +109,7 @@ def _parse_dji_filename_seq(name: str) -> Optional[int]:
 
 
 def _parse_flylog_filename_ts(name: str) -> Optional[float]:
-    # 20261221_154904_FLY.log
+    # Matches both YYYYMMDD_HHMMSS_FPV.log and legacy YYYYMMDD_HHMMSS_FLY.log
     m = re.search(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", name)
     if not m:
         return None
@@ -119,7 +127,7 @@ def _read_bbl_quick_meta(bbl_path: str) -> Dict:
         "path": bbl_path,
         "name": os.path.basename(bbl_path),
         "size": size,
-        "valid": size >= 20480,  # <20KB is typically unarmed / switch-off 6KB empty shell
+        "valid": size >= 20480,
         "start_ts": None,
         "duration_s": None,
         "reason": "" if size >= 20480 else "空日志(<20KB，未开启录制开关)",
@@ -140,7 +148,6 @@ def _read_bbl_quick_meta(bbl_path: str) -> Dict:
                 line = head[pos + 2 : nl].decode("ascii", errors="replace")
                 if line.startswith("Log start datetime:"):
                     dt_str = line.split(":", 1)[1].strip()
-                    # e.g. 2026-12-21T07:47:42.017+00:00
                     try:
                         dt_utc = datetime.datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
                         meta["start_ts"] = dt_utc.astimezone().timestamp()
@@ -149,7 +156,6 @@ def _read_bbl_quick_meta(bbl_path: str) -> Dict:
                 pos = nl + 1
 
             if meta["valid"]:
-                # Estimate duration quickly via first and last I-frame time varint
                 def read_uvb(buf, idx):
                     v = 0
                     sh = 0
@@ -162,7 +168,6 @@ def _read_bbl_quick_meta(bbl_path: str) -> Dict:
                         sh += 7
                     return v, idx
 
-                # First I-frame right after headers
                 first_i = head.find(b"I", pos)
                 t_first = None
                 li_first = None
@@ -170,7 +175,6 @@ def _read_bbl_quick_meta(bbl_path: str) -> Dict:
                     li_first, p2 = read_uvb(head, first_i + 1)
                     t_first, _ = read_uvb(head, p2)
 
-                # Tail 8KB for last I-frame
                 f.seek(max(pos, size - 8192))
                 tail = f.read()
                 if t_first is not None:
@@ -217,10 +221,6 @@ def _read_flylog_quick_meta(log_path: str) -> Dict:
 
 
 def _is_dji_split_continuation(prev_v: Dict, curr_v: Dict) -> bool:
-    """
-    Detect whether curr_v is the automatic ~4GB split continuation of prev_v on DJI O3/O4.
-    Real O4 Pro split observed at ~3.505 GiB (3.76 GB), seq +1, timestamp gap ~0.4s.
-    """
     if prev_v.get("has_audio") or curr_v.get("has_audio"):
         return False
     if (
@@ -231,7 +231,6 @@ def _is_dji_split_continuation(prev_v: Dict, curr_v: Dict) -> bool:
         return False
     if abs(float(prev_v.get("fps", 0)) - float(curr_v.get("fps", 0))) > 0.15:
         return False
-    # Previous segment must be close to DJI's 4GB split threshold (>= 3.0 GB)
     if int(prev_v.get("size", 0)) < 3_000_000_000:
         return False
     seq_prev = _parse_dji_filename_seq(prev_v["name"])
@@ -301,7 +300,7 @@ def _group_split_dji_videos(raw_videos: List[Dict]) -> List[Dict]:
 
 
 def scan_folder_and_pair(folder: str) -> Dict:
-    """Scan a flight footage folder, auto-group DJI 4GB splits, and auto-pair with BBL / FLY.log."""
+    """Scan a flight footage folder, auto-group DJI 4GB splits, and auto-pair with BBL / EdgeTX .log."""
     if not os.path.isdir(folder):
         raise RuntimeError(f"文件夹不存在: {folder}")
 
@@ -348,7 +347,6 @@ def scan_folder_and_pair(folder: str) -> Dict:
 
     videos = _group_split_dji_videos(raw_videos)
 
-    # Smart global-optimal pairing: score all (video_group, log) pairs and assign globally best matches first
     def pair_globally(candidates, max_dur_diff=25.0):
         scored = []
         for vi_idx, v in enumerate(videos):
@@ -356,14 +354,12 @@ def scan_folder_and_pair(folder: str) -> Dict:
                 cdur = c.get("duration_s")
                 ts_diff = abs((c.get("start_ts") or 0.0) - (v.get("start_ts") or 0.0))
                 if cdur is None:
-                    # P0-2: never blindly assign unknown-duration logs to unrelated videos
                     if ts_diff > 120.0:
                         continue
                     dur_diff = 999.0
                 else:
                     dur_diff = abs(cdur - v["duration_s"])
                     if dur_diff > max_dur_diff:
-                        # Allow shorter log only if timestamp is very close
                         if not (cdur < v["duration_s"] and ts_diff <= 90.0):
                             continue
                 score = dur_diff * 12.0 + min(ts_diff, 3600.0) * 0.05
@@ -449,6 +445,22 @@ def _prune_old_jobs_locked():
         JOBS.pop(jid, None)
 
 
+def _prune_old_previews():
+    try:
+        files = []
+        for e in os.scandir(PREVIEW_DIR):
+            if e.is_file() and e.name.endswith(".wav"):
+                files.append((e.stat().st_mtime, e.path))
+        files.sort(reverse=True)
+        for _, p in files[MAX_PREVIEW_FILES:]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _extract_item_mp4_paths(item: Dict) -> List[str]:
     raw_list = item.get("mp4_paths")
     if isinstance(raw_list, list) and raw_list:
@@ -456,7 +468,6 @@ def _extract_item_mp4_paths(item: Dict) -> List[str]:
     else:
         single = (item.get("mp4_path") or "").strip()
         paths = [single] if single else []
-    # Deduplicate while preserving order
     seen = set()
     unique = []
     for p in paths:
@@ -464,7 +475,6 @@ def _extract_item_mp4_paths(item: Dict) -> List[str]:
         if k not in seen:
             seen.add(k)
             unique.append(p)
-    # Enforce chronological order when all segments carry DJI filename timestamps
     if len(unique) > 1:
         parsed_ts = [_parse_dji_filename_ts(os.path.basename(p)) for p in unique]
         if all(ts is not None for ts in parsed_ts):
@@ -491,11 +501,104 @@ def _validate_source_videos(mp4_paths: List[str], item_idx: int) -> None:
             )
 
 
+def _generate_preview_audio(body: Dict) -> Dict:
+    """Render a local 48 kHz Stereo preview WAV into .cache/previews/ for instant browser playback."""
+    mode = (body.get("mode") or "bbl").strip().lower()
+    preset = (body.get("preset") or "cinewhoop").strip().lower()
+    style = (body.get("style") or "cinematic").strip().lower()
+    tuning = body.get("tuning") if isinstance(body.get("tuning"), dict) else None
+    full_render = bool(body.get("full", False))
+    max_dur = None if full_render else float(body.get("max_duration_s", 40.0) or 40.0)
+
+    bbl_path = (body.get("bbl_path") or "").strip()
+    log_path = (body.get("log_path") or "").strip()
+    mp4_paths = _extract_item_mp4_paths(body)
+
+    # Decide which source to preview
+    use_kind = mode
+    if mode == "both":
+        if bbl_path and os.path.isfile(bbl_path):
+            use_kind = "bbl"
+        elif log_path and os.path.isfile(log_path):
+            use_kind = "log"
+        else:
+            raise RuntimeError("请先选择有效的 .bbl 黑匣子或遥控器 .log 日志后再试听")
+
+    token = uuid.uuid4().hex[:14]
+    out_wav = os.path.join(PREVIEW_DIR, f"preview_{token}.wav")
+
+    if use_kind == "bbl":
+        if not bbl_path or not os.path.isfile(bbl_path):
+            raise RuntimeError("请先选择有效的 .bbl 黑匣子文件")
+        bbl_data = parse_bbl(bbl_path)
+        full_dur = float(bbl_data.duration_s)
+        res = synthesize_from_bbl(
+            bbl_path,
+            out_wav,
+            preset=preset,
+            style=style,
+            tuning=tuning,
+            bbl_data=bbl_data,
+            max_duration_s=max_dur,
+        )
+    elif use_kind == "log":
+        if not log_path or not os.path.isfile(log_path):
+            raise RuntimeError("请先选择有效的遥控器 .log 日志文件")
+        t_log, _ = parse_flylog(log_path)
+        full_dur = float(t_log[-1])
+
+        # Try O4 2000Hz gyro fusion automatically when a valid DJI O4 MP4 is also selected
+        o4_fusion = None
+        valid_mp4s = [p for p in mp4_paths if os.path.isfile(p)]
+        if valid_mp4s:
+            try:
+                al = align_flylog_to_o4(
+                    valid_mp4s,
+                    log_path,
+                    CACHE_DIR,
+                    response_comp_ms=FIXED_RESPONSE_COMP_MS,
+                    return_o4_omega=True,
+                )
+                t_o4, w_o4 = al.pop("_o4_omega")
+                o4_fusion = {"t_o4": t_o4, "w_o4": w_o4, "offset_s": al["offset_s"]}
+            except Exception:
+                # Fall back cleanly to pure .log preview if video isn't matched yet
+                o4_fusion = None
+
+        res = synthesize_from_flylog(
+            log_path,
+            out_wav,
+            preset=preset,
+            style=style,
+            tuning=tuning,
+            o4_fusion=o4_fusion,
+            max_duration_s=max_dur,
+        )
+    else:
+        raise RuntimeError(f"不支持的试听路线: {mode}")
+
+    _prune_old_previews()
+    return {
+        "token": token,
+        "audio_url": f"/api/preview-audio?token={token}",
+        "source_kind": use_kind,
+        "duration_s": res["duration_s"],
+        "full_duration_s": round(full_dur, 2),
+        "is_partial": bool(max_dur is not None and full_dur > res["duration_s"] + 0.25),
+        "render_ms": res["render_ms"],
+        "sample_rate": res["sample_rate"],
+        "channels": res["channels"],
+        "o4_fused": res["o4_fused"],
+        "metrics": res["metrics"],
+    }
+
+
 def _run_pipeline_worker(job_id: str, payload: Dict):
     items = payload.get("items", [])
-    preset = payload.get("preset", "cinewhoop")
-    mode = payload.get("mode", "bbl")  # bbl | log | both | manual_wav
-    manual_offset_ms = payload.get("manual_offset_ms", None)
+    preset = (payload.get("preset") or "cinewhoop").strip().lower()
+    style = (payload.get("style") or "cinematic").strip().lower()
+    tuning = payload.get("tuning") if isinstance(payload.get("tuning"), dict) else None
+    mode = (payload.get("mode") or "bbl").strip().lower()  # bbl | log | both
 
     results = []
     failed = []
@@ -503,13 +606,13 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
     try:
         if total == 0:
             raise RuntimeError("未提交任何待处理素材")
+        if mode not in ("bbl", "log", "both"):
+            raise RuntimeError(f"不支持的处理路线: {mode}")
 
         for idx, item in enumerate(items):
             mp4_paths = _extract_item_mp4_paths(item)
             bbl_path = (item.get("bbl_path") or "").strip()
             log_path = (item.get("log_path") or "").strip()
-            wav_path = (item.get("wav_path") or "").strip()
-            item_offset = item.get("manual_offset_ms", manual_offset_ms)
 
             display_name = (
                 f"{os.path.basename(mp4_paths[0])} (+{len(mp4_paths)-1}段合并)"
@@ -528,13 +631,11 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
             primary_mp4 = mp4_paths[0]
             base_dir = os.path.dirname(os.path.abspath(primary_mp4))
             out_video_dir = os.path.join(base_dir, "output_video")
-            out_audio_dir = os.path.join(base_dir, "output_audio")
             os.makedirs(out_video_dir, exist_ok=True)
             stem = os.path.splitext(os.path.basename(primary_mp4))[0]
             if len(mp4_paths) > 1:
                 stem = f"{stem}_merged"
 
-            # Decide which sub-tasks to run for this item
             sub_modes = []
             if mode == "both":
                 if bbl_path:
@@ -557,7 +658,7 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                     current_item=f"({idx+1}/{total}) {display_name} [{sm.upper()}]",
                     progress=round(base_pct * 100, 1),
                 )
-                _append_log(job_id, f"=== 开始处理 ({idx+1}/{total}): {display_name} [模式: {sm}] ===")
+                _append_log(job_id, f"=== 开始处理 ({idx+1}/{total}): {display_name} [模式: {sm} | 本地物理引擎] ===")
                 if len(mp4_paths) > 1:
                     seg_list = " + ".join(os.path.basename(p) for p in mp4_paths)
                     _append_log(job_id, f"多段大疆原片直出合并序列: {seg_list}")
@@ -566,145 +667,122 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                     _append_log(job_id, m)
 
                 try:
-                    align_info = None
-                    if sm == "bbl":
-                        if not bbl_path or not os.path.isfile(bbl_path):
-                            raise RuntimeError(f"缺少有效的 .bbl 黑匣子文件: {display_name}")
-                        os.makedirs(out_audio_dir, exist_ok=True)
-                        saved_wav = os.path.join(out_audio_dir, f"{stem}_bbl.wav")
-                        out_mp4 = os.path.join(out_video_dir, f"{stem}_bbl_audio.mp4")
+                    with tempfile.TemporaryDirectory(prefix="fpv_synth_") as tmp_dir:
+                        if sm == "bbl":
+                            if not bbl_path or not os.path.isfile(bbl_path):
+                                raise RuntimeError(f"缺少有效的 .bbl 黑匣子文件: {display_name}")
+                            out_mp4 = os.path.join(out_video_dir, f"{stem}_bbl_audio.mp4")
+                            tmp_wav = os.path.join(tmp_dir, f"{stem}_bbl.wav")
 
-                        fetch_audio_studio_wav(bbl_path, saved_wav, preset=preset, log_cb=log_cb)
-                        _update_job(job_id, progress=round((base_pct + span_pct * 0.40) * 100, 1))
+                            # 1) Decode BBL once & align 3D gyro
+                            bbl_data = parse_bbl(bbl_path)
+                            align_info = align_bbl_to_o4(
+                                mp4_paths, bbl_path, CACHE_DIR, bbl_data=bbl_data, log_cb=log_cb
+                            )
+                            _update_job(job_id, progress=round((base_pct + span_pct * 0.25) * 100, 1))
 
-                        if item_offset is not None and str(item_offset).strip() != "":
-                            off_ms = float(item_offset)
-                            align_info = {"method": "manual_override", "offset_s": off_ms / 1000.0, "offset_ms": off_ms}
-                            log_cb(f"采用手动指定偏移: {off_ms:+.1f} ms")
-                        else:
-                            align_info = align_bbl_to_o4(mp4_paths, bbl_path, CACHE_DIR, log_cb=log_cb)
-                        _update_job(job_id, progress=round((base_pct + span_pct * 0.65) * 100, 1))
+                            # 2) Synthesize 48 kHz Stereo WAV locally in temp dir (no output_audio/)
+                            synth_info = synthesize_from_bbl(
+                                bbl_path,
+                                tmp_wav,
+                                preset=preset,
+                                style=style,
+                                tuning=tuning,
+                                bbl_data=bbl_data,
+                                log_cb=log_cb,
+                            )
+                            _update_job(job_id, progress=round((base_pct + span_pct * 0.60) * 100, 1))
 
-                        mux_res = mux_aligned_audio(
-                            mp4_paths,
-                            saved_wav,
-                            out_mp4,
-                            align_info["offset_s"],
-                            log_cb=log_cb,
-                            progress_cb=lambda p: _update_job(
-                                job_id, progress=round((base_pct + span_pct * (0.65 + 0.35 * p)) * 100, 1)
-                            ),
-                        )
-                        results.append(
-                            {
-                                "source_video": primary_mp4,
-                                "source_videos": mp4_paths,
-                                "segment_count": len(mp4_paths),
-                                "mode": "bbl",
-                                "output_mp4": out_mp4,
-                                "saved_wav": saved_wav,
-                                "align": align_info,
-                                "output_size_mb": round(mux_res["output_size"] / 1048576.0, 1),
-                            }
-                        )
+                            # 3) Bit-exact MP4 box-level ALAC injection
+                            mux_res = mux_aligned_audio(
+                                mp4_paths,
+                                tmp_wav,
+                                out_mp4,
+                                align_info["offset_s"],
+                                log_cb=log_cb,
+                                progress_cb=lambda p: _update_job(
+                                    job_id, progress=round((base_pct + span_pct * (0.60 + 0.40 * p)) * 100, 1)
+                                ),
+                            )
+                            results.append(
+                                {
+                                    "source_video": primary_mp4,
+                                    "source_videos": mp4_paths,
+                                    "segment_count": len(mp4_paths),
+                                    "mode": "bbl",
+                                    "output_mp4": out_mp4,
+                                    "align": align_info,
+                                    "synth": {
+                                        "preset": preset,
+                                        "style": style,
+                                        "o4_fused": False,
+                                        "render_ms": synth_info["render_ms"],
+                                        "metrics": synth_info["metrics"],
+                                    },
+                                    "output_size_mb": round(mux_res["output_size"] / 1048576.0, 1),
+                                }
+                            )
 
-                    elif sm == "log":
-                        if not log_path or not os.path.isfile(log_path):
-                            raise RuntimeError(f"缺少有效的遥控器 .log 文件: {display_name}")
-                        os.makedirs(out_audio_dir, exist_ok=True)
-                        saved_wav = os.path.join(out_audio_dir, f"{stem}_log.wav")
-                        out_mp4 = os.path.join(out_video_dir, f"{stem}_log_audio.mp4")
+                        elif sm == "log":
+                            if not log_path or not os.path.isfile(log_path):
+                                raise RuntimeError(f"缺少有效的遥控器 .log 文件: {display_name}")
+                            out_mp4 = os.path.join(out_video_dir, f"{stem}_log_audio.mp4")
+                            tmp_wav = os.path.join(tmp_dir, f"{stem}_log.wav")
 
-                        fetch_fpvsound_wav(log_path, saved_wav, preset=preset, log_cb=log_cb)
-                        _update_job(job_id, progress=round((base_pct + span_pct * 0.45) * 100, 1))
-
-                        if item_offset is not None and str(item_offset).strip() != "":
-                            off_ms = float(item_offset)
-                            align_info = {"method": "manual_override", "offset_s": off_ms / 1000.0, "offset_ms": off_ms}
-                            log_cb(f"采用手动指定偏移: {off_ms:+.1f} ms")
-                        else:
+                            # 1) Align stick-to-gyro first & extract O4 2000Hz gyro for cross-source fusion
                             align_info = align_flylog_to_o4(
                                 mp4_paths,
                                 log_path,
                                 CACHE_DIR,
                                 response_comp_ms=FIXED_RESPONSE_COMP_MS,
+                                return_o4_omega=True,
                                 log_cb=log_cb,
                             )
-                        _update_job(job_id, progress=round((base_pct + span_pct * 0.65) * 100, 1))
+                            t_o4, w_o4 = align_info.pop("_o4_omega")
+                            o4_fusion = {"t_o4": t_o4, "w_o4": w_o4, "offset_s": align_info["offset_s"]}
+                            _update_job(job_id, progress=round((base_pct + span_pct * 0.25) * 100, 1))
 
-                        mux_res = mux_aligned_audio(
-                            mp4_paths,
-                            saved_wav,
-                            out_mp4,
-                            align_info["offset_s"],
-                            log_cb=log_cb,
-                            progress_cb=lambda p: _update_job(
-                                job_id, progress=round((base_pct + span_pct * (0.65 + 0.35 * p)) * 100, 1)
-                            ),
-                        )
-                        results.append(
-                            {
-                                "source_video": primary_mp4,
-                                "source_videos": mp4_paths,
-                                "segment_count": len(mp4_paths),
-                                "mode": "log",
-                                "output_mp4": out_mp4,
-                                "saved_wav": saved_wav,
-                                "align": align_info,
-                                "output_size_mb": round(mux_res["output_size"] / 1048576.0, 1),
-                            }
-                        )
-
-                    elif sm == "manual_wav":
-                        if not wav_path or not os.path.isfile(wav_path):
-                            raise RuntimeError(f"缺少有效的本地 WAV/音频文件: {display_name}")
-                        out_mp4 = os.path.join(out_video_dir, f"{stem}_wav_audio.mp4")
-
-                        if item_offset is not None and str(item_offset).strip() != "":
-                            off_ms = float(item_offset)
-                            align_info = {"method": "manual_override", "offset_s": off_ms / 1000.0, "offset_ms": off_ms}
-                            log_cb(f"手动 WAV 模式：采用指定偏移 {off_ms:+.1f} ms")
-                        elif bbl_path and os.path.isfile(bbl_path):
-                            log_cb("手动 WAV 模式：检测到附带 .bbl，自动执行 3D 陀螺仪精确对齐...")
-                            align_info = align_bbl_to_o4(mp4_paths, bbl_path, CACHE_DIR, log_cb=log_cb)
-                        elif log_path and os.path.isfile(log_path):
-                            log_cb("手动 WAV 模式：检测到附带 .log，自动执行 3D 摇杆-陀螺仪对齐...")
-                            align_info = align_flylog_to_o4(
-                                mp4_paths,
+                            # 2) Synthesize 48 kHz Stereo WAV locally with O4 2000Hz gyro fusion
+                            synth_info = synthesize_from_flylog(
                                 log_path,
-                                CACHE_DIR,
-                                response_comp_ms=FIXED_RESPONSE_COMP_MS,
+                                tmp_wav,
+                                preset=preset,
+                                style=style,
+                                tuning=tuning,
+                                o4_fusion=o4_fusion,
                                 log_cb=log_cb,
                             )
-                        else:
-                            align_info = {"method": "zero_offset", "offset_s": 0.0, "offset_ms": 0.0}
-                            log_cb("手动 WAV 模式：未提供日志或自定义偏移，默认按 0.0 ms 起点合并")
+                            _update_job(job_id, progress=round((base_pct + span_pct * 0.60) * 100, 1))
 
-                        _update_job(job_id, progress=round((base_pct + span_pct * 0.45) * 100, 1))
-                        mux_res = mux_aligned_audio(
-                            mp4_paths,
-                            wav_path,
-                            out_mp4,
-                            align_info["offset_s"],
-                            log_cb=log_cb,
-                            progress_cb=lambda p: _update_job(
-                                job_id, progress=round((base_pct + span_pct * (0.45 + 0.55 * p)) * 100, 1)
-                            ),
-                        )
-                        results.append(
-                            {
-                                "source_video": primary_mp4,
-                                "source_videos": mp4_paths,
-                                "segment_count": len(mp4_paths),
-                                "mode": "manual_wav",
-                                "output_mp4": out_mp4,
-                                "saved_wav": wav_path,
-                                "align": align_info,
-                                "output_size_mb": round(mux_res["output_size"] / 1048576.0, 1),
-                            }
-                        )
-                    else:
-                        raise RuntimeError(f"未知的处理模式: {sm}")
+                            # 3) Bit-exact MP4 box-level ALAC injection
+                            mux_res = mux_aligned_audio(
+                                mp4_paths,
+                                tmp_wav,
+                                out_mp4,
+                                align_info["offset_s"],
+                                log_cb=log_cb,
+                                progress_cb=lambda p: _update_job(
+                                    job_id, progress=round((base_pct + span_pct * (0.60 + 0.40 * p)) * 100, 1)
+                                ),
+                            )
+                            results.append(
+                                {
+                                    "source_video": primary_mp4,
+                                    "source_videos": mp4_paths,
+                                    "segment_count": len(mp4_paths),
+                                    "mode": "log",
+                                    "output_mp4": out_mp4,
+                                    "align": align_info,
+                                    "synth": {
+                                        "preset": preset,
+                                        "style": style,
+                                        "o4_fused": synth_info["o4_fused"],
+                                        "render_ms": synth_info["render_ms"],
+                                        "metrics": synth_info["metrics"],
+                                    },
+                                    "output_size_mb": round(mux_res["output_size"] / 1048576.0, 1),
+                                }
+                            )
                 except Exception as e:
                     err_msg = _fmt_exc(e)
                     _append_log(job_id, f"[失败] {display_name} [{sm.upper()}]: {err_msg}")
@@ -719,7 +797,7 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                 results=results,
                 failed=[],
             )
-            _append_log(job_id, f"全部任务完成，共生成 {len(results)} 个无损带声母版文件。")
+            _append_log(job_id, f"全部任务完成，共生成 {len(results)} 个 48kHz 立体声无损带声母版文件。")
         else:
             summary = "；".join(f"{f['item']} [{f['mode'].upper()}]: {f['error']}" for f in failed[:4])
             if len(failed) > 4:
@@ -745,7 +823,7 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        pass  # Keep console clean
+        pass
 
     def _send_json(self, obj, status=200):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -755,6 +833,54 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def _send_wav_with_range(self, wav_path: str):
+        file_size = os.path.getsize(wav_path)
+        range_hdr = self.headers.get("Range")
+        start = 0
+        end = file_size - 1
+        status = 200
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",", 1)[0].strip()
+            if "-" in spec:
+                s_part, e_part = spec.split("-", 1)
+                if s_part == "" and e_part:
+                    length = int(e_part)
+                    start = max(0, file_size - length)
+                    end = file_size - 1
+                else:
+                    start = int(s_part) if s_part else 0
+                    end = int(e_part) if e_part else (file_size - 1)
+                if start >= file_size or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.end_headers()
+                    return
+                end = min(end, file_size - 1)
+                status = 206
+
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.send_header("Content-Length", str(length))
+        self.end_headers()
+
+        with open(wav_path, "rb") as f:
+            f.seek(start)
+            rem = length
+            while rem > 0:
+                chunk = f.read(min(262144, rem))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    break
+                rem -= len(chunk)
 
     def _validate_host(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
@@ -809,12 +935,29 @@ class Handler(BaseHTTPRequestHandler):
                     env["ok"] = False
                     env[f"{k}_err"] = _fmt_exc(e)
             try:
-                import playwright  # noqa
-                env["playwright"] = True
+                import numpy as _np  # noqa
+                env["numpy"] = _np.__version__
             except Exception:
-                env["playwright"] = False
+                env["numpy"] = None
                 env["ok"] = False
             self._send_json(env)
+            return
+
+        if parsed.path == "/api/audio-presets":
+            self._send_json(get_audio_presets_schema())
+            return
+
+        if parsed.path == "/api/preview-audio":
+            qs = parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0].strip()
+            if not re.fullmatch(r"[0-9a-f]{8,32}", token):
+                self._send_json({"error": "无效的试听令牌"}, 400)
+                return
+            wav_path = os.path.join(PREVIEW_DIR, f"preview_{token}.wav")
+            if not os.path.isfile(wav_path):
+                self._send_json({"error": "试听音频不存在或已被清理，请重新生成"}, 404)
+                return
+            self._send_wav_with_range(wav_path)
             return
 
         if parsed.path == "/api/job-status":
@@ -861,7 +1004,6 @@ class Handler(BaseHTTPRequestHandler):
                                 metas.append(m)
                             except Exception:
                                 metas.append({"path": vp, "name": os.path.basename(vp)})
-                    # Order naturally by DJI timestamp / sequence so multi-select order never breaks stitching
                     metas.sort(
                         key=lambda m: (
                             _parse_dji_filename_ts(m.get("name", "")) or m.get("start_ts") or 0.0,
@@ -881,13 +1023,23 @@ class Handler(BaseHTTPRequestHandler):
                     return
 
                 if kind == "video":
-                    p = _pick_dialog("file", "选择 DJI O3/O4 原始 MP4 视频", [("DJI 视频", "*.mp4;*.MP4;*.mov;*.MOV"), ("所有文件", "*.*")])
+                    p = _pick_dialog(
+                        "file",
+                        "选择 DJI O3/O4 原始 MP4 视频",
+                        [("DJI 视频", "*.mp4;*.MP4;*.mov;*.MOV"), ("所有文件", "*.*")],
+                    )
                 elif kind == "bbl":
-                    p = _pick_dialog("file", "选择 Betaflight 黑匣子 (.bbl / .bfl)", [("黑匣子日志", "*.bbl;*.bfl;*.BBL;*.BFL"), ("所有文件", "*.*")])
+                    p = _pick_dialog(
+                        "file",
+                        "选择 Betaflight 黑匣子 (.bbl / .bfl)",
+                        [("黑匣子日志", "*.bbl;*.bfl;*.BBL;*.BFL"), ("所有文件", "*.*")],
+                    )
                 elif kind == "log":
-                    p = _pick_dialog("file", "选择 PA01 遥控器日志 (.log)", [("遥控器日志", "*.log;*.LOG"), ("所有文件", "*.*")])
-                elif kind == "wav":
-                    p = _pick_dialog("file", "选择本地 WAV / 音频文件", [("音频文件", "*.wav;*.WAV;*.mp3;*.m4a;*.flac"), ("所有文件", "*.*")])
+                    p = _pick_dialog(
+                        "file",
+                        "选择 EdgeTX 遥控器日志 (fpvmux_log / flylog .log)",
+                        [("遥控器日志", "*.log;*.LOG"), ("所有文件", "*.*")],
+                    )
                 else:
                     p = _pick_dialog("file", "选择文件")
                 meta = None
@@ -902,6 +1054,17 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path == "/api/scan-folder":
                 folder = (body.get("folder") or "").strip()
                 res = scan_folder_and_pair(folder)
+                self._send_json(res)
+                return
+
+            if parsed.path == "/api/preview-audio":
+                if not PREVIEW_LOCK.acquire(blocking=False):
+                    self._send_json({"error": "正在渲染上一次试听音频，请稍候 1~2 秒"}, 409)
+                    return
+                try:
+                    res = _generate_preview_audio(body)
+                finally:
+                    PREVIEW_LOCK.release()
                 self._send_json(res)
                 return
 
@@ -948,7 +1111,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 abs_fp = os.path.abspath(fp)
                 if os.path.isfile(abs_fp):
-                    # Pass command string directly so Windows explorer parses /select,"path" with spaces/commas reliably
                     subprocess.Popen(f'explorer.exe /select,"{abs_fp}"')
                 else:
                     subprocess.Popen(["explorer.exe", abs_fp])

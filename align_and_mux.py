@@ -12,6 +12,9 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from bbl_parser import BBLData, parse_bbl
+from audio_synth import parse_flylog_ext
+
 _EXEC_CACHE: Dict[str, str] = {}
 _EXEC_CACHE_LOCK = threading.Lock()
 
@@ -507,6 +510,7 @@ def align_bbl_to_o4(
     mp4_path: Union[str, Sequence[str]],
     bbl_path: str,
     cache_dir: str,
+    bbl_data: Optional[BBLData] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
     """Method A: 3D Gyro-to-Gyro cross-correlation between DJI O4 IMU (single or split) and Betaflight BBL."""
@@ -518,22 +522,13 @@ def align_bbl_to_o4(
     mp4_paths = _normalize_mp4_paths(mp4_path)
     t_o4, w_o4, o4_total_dur = _load_o4_omega_sequence(mp4_paths, cache_dir, emit)
 
-    bbl_key = _stable_cache_key(bbl_path)
-    bbl_json_path = os.path.join(cache_dir, f"bbl_{bbl_key}.json")
-    d_bbl = _load_or_export_imu_json(
-        bbl_json_path,
-        mp4_paths[0],
-        gyro_file=bbl_path,
-        hit_msg="命中黑匣子陀螺仪缓存",
-        miss_msg="正在通过 Gyroflow 解码飞控黑匣子 (.bbl)...",
-        emit=emit,
-    )
-
-    raw = d_bbl.get("raw_imu") or []
-    if len(raw) < 50:
+    if bbl_data is None:
+        emit(f"正在原生解码飞控黑匣子 {os.path.basename(bbl_path)}...")
+        bbl_data = parse_bbl(bbl_path)
+    if bbl_data.frame_count < 50:
         raise RuntimeError("黑匣子 .bbl 文件中没有有效陀螺仪帧（可能是未开启录制开关的 6KB 空日志）")
-    t_bbl = np.array([r["timestamp_ms"] / 1000.0 for r in raw], dtype=np.float64)
-    g_bbl = np.array([r["gyro"] for r in raw], dtype=np.float64)
+    t_bbl = bbl_data.t_s
+    g_bbl = bbl_data.gyro_dps
 
     fs = 500.0
     dt = 1.0 / fs
@@ -659,35 +654,9 @@ def align_bbl_to_o4(
 
 
 def parse_flylog(log_path: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Parse FPVSound flylog.lua .log (elapsed_sec, throttle, yaw, pitch, roll) with monotonic check."""
-    rows = []
-    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            s = line.strip()
-            if not s:
-                continue
-            parts = s.split(",")
-            if len(parts) < 5:
-                continue
-            try:
-                rows.append([float(x) for x in parts[:5]])
-            except ValueError:
-                continue
-    if len(rows) < 20:
-        raise RuntimeError("遥控器 .log 文件行数过少或格式异常")
-    arr = np.array(rows, dtype=np.float64)
-    t = arr[:, 0]
-    dt = np.diff(t)
-    if np.any(dt < 0):
-        raise RuntimeError("遥控器 .log 时间列出现倒退或重置（非单调递增），请检查日志文件是否损坏")
-    # Deduplicate rare identical timestamps while guaranteeing strict monotonicity for np.interp
-    if np.any(dt == 0):
-        keep = np.concatenate(([True], dt > 0))
-        arr = arr[keep]
-        t = arr[:, 0]
-    if len(t) < 20 or not np.all(np.diff(t) > 0):
-        raise RuntimeError("遥控器 .log 有效递增时间点过少或格式异常")
-    return t, arr[:, 1:5]  # t, [thr, yaw, pitch, roll]
+    """Parse EdgeTX .log (supports both legacy flylog.lua 5-col and fpvmux_log.lua v1)."""
+    parsed = parse_flylog_ext(log_path)
+    return parsed["t_s"], parsed["sticks"]
 
 
 def align_flylog_to_o4(
@@ -695,6 +664,7 @@ def align_flylog_to_o4(
     log_path: str,
     cache_dir: str,
     response_comp_ms: float = 20.0,
+    return_o4_omega: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
     """Method B: 3D Stick-to-Gyro cross-correlation between PA01 FLY.log and DJI O4 IMU (single or split)."""
@@ -756,7 +726,7 @@ def align_flylog_to_o4(
     emit(
         f"摇杆-陀螺仪 3D 对齐完成: 原始 {tau_raw*1000:+.1f} ms + 响应补偿 {response_comp_ms:+.0f} ms = {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f}"
     )
-    return {
+    res = {
         "method": "flylog_3d_stick",
         "offset_s": tau_final,
         "offset_ms": round(tau_final * 1000.0, 2),
@@ -768,6 +738,9 @@ def align_flylog_to_o4(
         "o4_duration_s": round(float(o4_total_dur), 3),
         "log_duration_s": round(float(t_log[-1]), 3),
     }
+    if return_o4_omega:
+        res["_o4_omega"] = (t_o4, w_o4)
+    return res
 
 
 def _load_audio_as_pcm16(
