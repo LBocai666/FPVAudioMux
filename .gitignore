@@ -1,0 +1,16 @@
+# Local assistant context (contains local paths & personal hardware profile)
+AGENTS.md
+
+# Local cache & Python artifacts
+.cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
