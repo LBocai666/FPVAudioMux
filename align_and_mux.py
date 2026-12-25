@@ -630,8 +630,8 @@ def align_bbl_to_o4(
                     continue
                 win_pts.append((float(t0 + win_s / 2.0), float(ab)))
 
-    drift_ppm = 0.0
-    max_res_ms = 0.0
+    drift_ppm: Optional[float] = None
+    max_res_ms: Optional[float] = None
     if len(win_pts) >= 3:
         ts_m = np.array([p[0] for p in win_pts])
         offs = np.array([p[1] for p in win_pts])
@@ -650,16 +650,18 @@ def align_bbl_to_o4(
     else:
         tau_final = float(tau_3d)
 
+    drift_txt = f"{drift_ppm:+.1f} ppm | 最大残差 {max_res_ms:.2f} ms" if drift_ppm is not None else "数据不足"
     emit(
-        f"双陀螺仪 3D 对齐完成: 偏移 {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | 漂移 {drift_ppm:+.1f} ppm | 最大残差 {max_res_ms:.2f} ms（有效窗口 {len(win_pts)}/5）"
+        f"双陀螺仪 3D 对齐完成: 偏移 {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | 漂移 {drift_txt}（有效窗口 {len(win_pts)}/5）"
     )
     return {
         "method": "bbl_3d_gyro",
         "offset_s": tau_final,
         "offset_ms": round(tau_final * 1000.0, 2),
         "correlation": round(r_3d, 4),
-        "drift_ppm": round(drift_ppm, 2),
-        "max_residual_ms": round(max_res_ms, 2),
+        "drift_ppm": round(drift_ppm, 2) if drift_ppm is not None else None,
+        "max_residual_ms": round(max_res_ms, 2) if max_res_ms is not None else None,
+        "valid_window_count": len(win_pts),
         "o4_duration_s": round(float(o4_total_dur), 3),
         "log_duration_s": round(float(t_bbl[-1]), 3),
     }

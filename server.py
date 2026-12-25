@@ -1,6 +1,9 @@
+from collections import OrderedDict
 import copy
 import datetime
+import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -8,11 +11,22 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import numpy as np
+except ImportError:
+    print(
+        "[启动失败] 未检测到 NumPy 运行库。请执行 `pip install numpy` 后再启动 FPV Audio Mux。",
+        file=sys.stderr,
+        flush=True,
+    )
+    sys.exit(1)
 
 from align_and_mux import (
     align_bbl_to_o4,
@@ -25,14 +39,16 @@ from align_and_mux import (
     probe_video_info,
 )
 from audio_synth import (
+    DRONE_PRESETS,
+    SOUND_PROFILES,
     find_active_flight_start,
     get_audio_presets_schema,
     parse_flylog_ext,
+    resolve_tuning,
     synthesize_from_bbl,
     synthesize_from_flylog,
 )
 from bbl_parser import parse_bbl
-import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -41,8 +57,10 @@ PREVIEW_DIR = os.path.join(CACHE_DIR, "previews")
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(PREVIEW_DIR, exist_ok=True)
 
+ENGINE_CACHE_VERSION = "v4.5.1"
 MAX_STORED_JOBS = 20
-MAX_PREVIEW_FILES = 6
+MAX_PREVIEW_FILES = 10
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
 FIXED_RESPONSE_COMP_MS = 12.0
 
 JOBS: Dict[str, Dict] = {}
@@ -51,14 +69,82 @@ TK_LOCK = threading.Lock()
 PIPELINE_LOCK = threading.Lock()
 PREVIEW_LOCK = threading.Lock()
 
+# Bounded in-memory LRU caches to speed up iterative slider previewing
+_MEM_CACHE_LOCK = threading.Lock()
+_PARSED_BBL_CACHE: "OrderedDict[Tuple, Any]" = OrderedDict()
+_PARSED_LOG_CACHE: "OrderedDict[Tuple, Any]" = OrderedDict()
+_LOG_ALIGN_CACHE: "OrderedDict[Tuple, Dict]" = OrderedDict()
+_MAX_MEM_CACHE = 4
+
+
+class BadRequestError(Exception):
+    """Raised when client payload or query parameters fail validation (HTTP 400)."""
+
 
 def _fmt_exc(e: Exception) -> str:
     msg = str(e).strip()
-    if isinstance(e, RuntimeError) and msg:
+    if isinstance(e, (RuntimeError, BadRequestError)) and msg:
         return msg
     if msg:
         return f"{type(e).__name__}: {msg}"
     return type(e).__name__
+
+
+def _file_sig(path: str) -> Tuple[str, int, int]:
+    st = os.stat(path)
+    return (os.path.normcase(os.path.abspath(path)), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _lru_get(cache: OrderedDict, key: Tuple):
+    with _MEM_CACHE_LOCK:
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+
+def _lru_put(cache: OrderedDict, key: Tuple, val: Any):
+    with _MEM_CACHE_LOCK:
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > _MAX_MEM_CACHE:
+            cache.popitem(last=False)
+
+
+def _get_cached_bbl(bbl_path: str):
+    key = _file_sig(bbl_path)
+    cached = _lru_get(_PARSED_BBL_CACHE, key)
+    if cached is not None:
+        return cached
+    data = parse_bbl(bbl_path)
+    _lru_put(_PARSED_BBL_CACHE, key, data)
+    return data
+
+
+def _get_cached_log(log_path: str) -> Dict:
+    key = _file_sig(log_path)
+    cached = _lru_get(_PARSED_LOG_CACHE, key)
+    if cached is not None:
+        return cached
+    data = parse_flylog_ext(log_path)
+    _lru_put(_PARSED_LOG_CACHE, key, data)
+    return data
+
+
+def _get_cached_log_o4_align(mp4_paths: Sequence[str], log_path: str) -> Dict:
+    key = (tuple(_file_sig(p) for p in mp4_paths), _file_sig(log_path), FIXED_RESPONSE_COMP_MS)
+    cached = _lru_get(_LOG_ALIGN_CACHE, key)
+    if cached is not None:
+        return cached
+    al = align_flylog_to_o4(
+        list(mp4_paths),
+        log_path,
+        CACHE_DIR,
+        response_comp_ms=FIXED_RESPONSE_COMP_MS,
+        return_o4_omega=True,
+    )
+    _lru_put(_LOG_ALIGN_CACHE, key, al)
+    return al
 
 
 def _pick_dialog(mode: str, title: str = "", filetypes=None):
@@ -112,7 +198,7 @@ def _parse_dji_filename_seq(name: str) -> Optional[int]:
 
 
 def _parse_flylog_filename_ts(name: str) -> Optional[float]:
-    # Matches both YYYYMMDD_HHMMSS_FPV.log and legacy YYYYMMDD_HHMMSS_FLY.log
+    # Matches YYYYMMDD_HHMMSS_FPV.log, YYYYMMDD_HHMMSS_01_FPV.log, and legacy YYYYMMDD_HHMMSS_FLY.log
     m = re.search(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", name)
     if not m:
         return None
@@ -302,8 +388,133 @@ def _group_split_dji_videos(raw_videos: List[Dict]) -> List[Dict]:
     return [_build_video_group_entry(g) for g in groups]
 
 
+def _hungarian_min_cost(cost: List[List[float]]) -> List[int]:
+    """
+    Pure-Python O(N^3) Hungarian algorithm for minimum-cost rectangular assignment (n_rows <= n_cols).
+    Returns a list `row_to_col` of length n_rows (0-indexed column assigned to each row).
+    """
+    n_rows = len(cost)
+    if n_rows == 0:
+        return []
+    n_cols = len(cost[0])
+    u = [0.0] * (n_rows + 1)
+    v = [0.0] * (n_cols + 1)
+    p = [0] * (n_cols + 1)
+    way = [0] * (n_cols + 1)
+
+    for i in range(1, n_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [math.inf] * (n_cols + 1)
+        used = [False] * (n_cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = math.inf
+            j1 = 0
+            row_i0 = cost[i0 - 1]
+            for j in range(1, n_cols + 1):
+                if not used[j]:
+                    cur = row_i0[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    row_to_col = [-1] * n_rows
+    for j in range(1, n_cols + 1):
+        if p[j] != 0:
+            row_to_col[p[j] - 1] = j - 1
+    return row_to_col
+
+
+def pair_globally_optimal(
+    videos: List[Dict],
+    candidates: List[Dict],
+    max_dur_diff: float = 25.0,
+) -> Dict[int, Tuple[Dict, float, float, bool]]:
+    """
+    True globally optimal bipartite matching via Hungarian algorithm with per-video unmatched dummy slots.
+    Returns {video_idx: (candidate, dur_diff, ts_diff, is_confident)}.
+    """
+    n_v = len(videos)
+    n_c = len(candidates)
+    if n_v == 0 or n_c == 0:
+        return {}
+
+    UNMATCHED_COST = 15000.0
+    FORBIDDEN_COST = 1e8
+
+    # Columns: [0 .. n_c-1] real candidates, [n_c .. n_c+n_v-1] per-video "unmatched" dummy columns
+    n_cols = n_c + n_v
+    cost_mat: List[List[float]] = [[FORBIDDEN_COST] * n_cols for _ in range(n_v)]
+    meta_mat: Dict[Tuple[int, int], Tuple[float, float]] = {}
+
+    for vi_idx, v in enumerate(videos):
+        v_dur = max(0.5, float(v.get("duration_s", 0.0)))
+        v_ts = float(v.get("start_ts") or 0.0)
+        # Dummy unmatched option for this video
+        cost_mat[vi_idx][n_c + vi_idx] = UNMATCHED_COST
+
+        for ci_idx, c in enumerate(candidates):
+            cdur = c.get("duration_s")
+            ts_diff = abs(float(c.get("start_ts") or 0.0) - v_ts)
+            if cdur is None:
+                if ts_diff > 120.0:
+                    continue
+                dur_diff = 999.0
+                score = 12000.0 + ts_diff * 5.0
+            else:
+                dur_diff = abs(float(cdur) - v_dur)
+                cov_ratio = min(float(cdur), v_dur) / v_dur
+                if dur_diff > max_dur_diff:
+                    if not (float(cdur) < v_dur and ts_diff <= 90.0 and cov_ratio >= 0.5):
+                        continue
+                # Convex duration-diff penalty ensures Hungarian avoids extreme mismatches (0+40 worse than 20+20)
+                score = (
+                    dur_diff * 12.0
+                    + (dur_diff * dur_diff) * 0.4
+                    + min(ts_diff, 3600.0) * 0.05
+                    + (1.0 - cov_ratio) * 180.0
+                )
+            if score < UNMATCHED_COST:
+                cost_mat[vi_idx][ci_idx] = score
+                meta_mat[(vi_idx, ci_idx)] = (dur_diff, ts_diff)
+
+    assignment = _hungarian_min_cost(cost_mat)
+    assigned: Dict[int, Tuple[Dict, float, float, bool]] = {}
+    for vi_idx, col_idx in enumerate(assignment):
+        if 0 <= col_idx < n_c and (vi_idx, col_idx) in meta_mat:
+            dur_diff, ts_diff = meta_mat[(vi_idx, col_idx)]
+            # Confidence checks known duration and reasonable margin
+            row_scores = sorted(cost_mat[vi_idx][j] for j in range(n_c) if cost_mat[vi_idx][j] < UNMATCHED_COST)
+            best_s = cost_mat[vi_idx][col_idx]
+            second_s = row_scores[1] if len(row_scores) > 1 else UNMATCHED_COST
+            ambiguous = (dur_diff > 3.0) and ((second_s - best_s) < 12.0)
+            confident = (dur_diff < 999.0) and (not ambiguous)
+            assigned[vi_idx] = (candidates[col_idx], dur_diff, ts_diff, confident)
+    return assigned
+
+
 def scan_folder_and_pair(folder: str) -> Dict:
-    """Scan a flight footage folder, auto-group DJI 4GB splits, and auto-pair with BBL / EdgeTX .log."""
+    """Scan a flight footage folder, auto-group DJI 4GB splits, and globally auto-pair with BBL / EdgeTX .log."""
     if not os.path.isdir(folder):
         raise RuntimeError(f"文件夹不存在: {folder}")
 
@@ -349,36 +560,8 @@ def scan_folder_and_pair(folder: str) -> Dict:
                 skipped_logs.append({"name": entry.name, "size": lm["size"], "reason": lm["reason"]})
 
     videos = _group_split_dji_videos(raw_videos)
-
-    def pair_globally(candidates, max_dur_diff=25.0):
-        scored = []
-        for vi_idx, v in enumerate(videos):
-            for c in candidates:
-                cdur = c.get("duration_s")
-                ts_diff = abs((c.get("start_ts") or 0.0) - (v.get("start_ts") or 0.0))
-                if cdur is None:
-                    if ts_diff > 120.0:
-                        continue
-                    dur_diff = 999.0
-                else:
-                    dur_diff = abs(cdur - v["duration_s"])
-                    if dur_diff > max_dur_diff:
-                        if not (cdur < v["duration_s"] and ts_diff <= 90.0):
-                            continue
-                score = dur_diff * 12.0 + min(ts_diff, 3600.0) * 0.05
-                scored.append((score, vi_idx, c, dur_diff, ts_diff))
-        scored.sort(key=lambda x: x[0])
-        assigned = {}
-        used_c = set()
-        for score, vi_idx, c, dur_diff, ts_diff in scored:
-            if vi_idx in assigned or c["path"] in used_c:
-                continue
-            assigned[vi_idx] = (c, dur_diff, ts_diff)
-            used_c.add(c["path"])
-        return assigned
-
-    bbl_map = pair_globally(bbls, max_dur_diff=20.0)
-    log_map = pair_globally(logs, max_dur_diff=20.0)
+    bbl_map = pair_globally_optimal(videos, bbls, max_dur_diff=20.0)
+    log_map = pair_globally_optimal(videos, logs, max_dur_diff=20.0)
 
     pairs = []
     for vi_idx, v in enumerate(videos):
@@ -390,23 +573,27 @@ def scan_folder_and_pair(folder: str) -> Dict:
             note_parts.append(f"自动合并 {len(v['segments'])} 段")
         if b_hit:
             if b_hit[1] >= 999.0:
-                note_parts.append("BBL 时长未知(按时间接近待核对)")
+                note_parts.append("BBL 时长未知(待核对)")
             else:
-                note_parts.append(f"BBL 时长差 {b_hit[1]:.2f}s")
+                tag = "待确认" if not b_hit[3] else ""
+                note_parts.append(f"BBL 时长差 {b_hit[1]:.2f}s{(' ' + tag) if tag else ''}")
         if l_hit:
             if l_hit[1] >= 999.0:
                 note_parts.append("LOG 时长未知(待核对)")
             else:
-                note_parts.append(f"LOG 时长差 {l_hit[1]:.2f}s")
+                tag = "待确认" if not l_hit[3] else ""
+                note_parts.append(f"LOG 时长差 {l_hit[1]:.2f}s{(' ' + tag) if tag else ''}")
 
-        b_confident = bool(b_hit and b_hit[1] < 999.0)
-        l_confident = bool(l_hit and l_hit[1] < 999.0)
+        b_confident = bool(b_hit and b_hit[3])
+        l_confident = bool(l_hit and l_hit[3])
         default_checked = b_confident or l_confident
         pairs.append(
             {
                 "video": v,
                 "bbl": b_hit[0] if b_hit else None,
                 "log": l_hit[0] if l_hit else None,
+                "bbl_confident": b_confident,
+                "log_confident": l_confident,
                 "checked": default_checked,
                 "note": " · ".join(note_parts) if note_parts else "未匹配到有效日志",
             }
@@ -448,12 +635,25 @@ def _prune_old_jobs_locked():
         JOBS.pop(jid, None)
 
 
-def _prune_old_previews():
+_PREVIEW_FILE_RE = re.compile(r"^preview_[0-9a-f]{8,32}\.wav$")
+
+
+def _prune_old_previews(protect_path: Optional[str] = None):
+    prot_norm = os.path.normcase(os.path.abspath(protect_path)) if protect_path else None
     try:
         files = []
         for e in os.scandir(PREVIEW_DIR):
-            if e.is_file() and e.name.endswith(".wav"):
+            if not e.is_file():
+                continue
+            # Only clean completed preview WAVs created by this app; never touch *.writing.wav
+            if not _PREVIEW_FILE_RE.fullmatch(e.name):
+                continue
+            if prot_norm and os.path.normcase(os.path.abspath(e.path)) == prot_norm:
+                continue
+            try:
                 files.append((e.stat().st_mtime, e.path))
+            except OSError:
+                continue
         files.sort(reverse=True)
         for _, p in files[MAX_PREVIEW_FILES:]:
             try:
@@ -467,14 +667,14 @@ def _prune_old_previews():
 def _extract_item_mp4_paths(item: Dict) -> List[str]:
     raw_list = item.get("mp4_paths")
     if isinstance(raw_list, list) and raw_list:
-        paths = [str(p).strip() for p in raw_list if str(p).strip()]
+        paths = [str(p).strip() for p in raw_list if isinstance(p, str) and p.strip()]
     else:
-        single = (item.get("mp4_path") or "").strip()
-        paths = [single] if single else []
+        single = item.get("mp4_path")
+        paths = [single.strip()] if isinstance(single, str) and single.strip() else []
     seen = set()
     unique = []
     for p in paths:
-        k = os.path.abspath(p).lower()
+        k = os.path.normcase(os.path.abspath(p))
         if k not in seen:
             seen.add(k)
             unique.append(p)
@@ -494,22 +694,137 @@ def _extract_item_mp4_paths(item: Dict) -> List[str]:
 def _validate_source_videos(mp4_paths: List[str], item_idx: int) -> None:
     if not mp4_paths:
         raise RuntimeError(f"第 {item_idx + 1} 项未指定视频文件")
+    metas = []
     for p in mp4_paths:
         if not os.path.isfile(p):
             raise RuntimeError(f"第 {item_idx + 1} 项视频文件不存在: {p}")
         vi = probe_video_info(p)
+        if not vi.get("has_djmd"):
+            raise RuntimeError(
+                f"源视频不含 DJI djmd 陀螺仪轨（非未增稳天空端原片，如眼镜录屏）: {os.path.basename(p)}"
+            )
         if vi.get("has_audio"):
             raise RuntimeError(
                 f"源视频已含音轨，请使用大疆天空端无声原片（勿重复选择已合成文件）: {os.path.basename(p)}"
             )
+        if float(vi.get("duration_s", 0.0)) <= 0.2:
+            raise RuntimeError(f"源视频时长无效或文件损坏: {os.path.basename(p)}")
+        metas.append(vi)
+
+    if len(metas) > 1:
+        m0 = metas[0]
+        for idx, m in enumerate(metas[1:], start=2):
+            if (
+                m.get("width") != m0.get("width")
+                or m.get("height") != m0.get("height")
+                or m.get("codec") != m0.get("codec")
+                or abs(float(m.get("fps", 0)) - float(m0.get("fps", 0))) > 0.25
+            ):
+                raise RuntimeError(
+                    f"第 {idx} 段视频参数与首段不一致（{m.get('width')}x{m.get('height')} {m.get('codec')} {m.get('fps')}fps），无法无损直出合并"
+                )
 
 
-def _generate_preview_audio(body: Dict) -> Dict:
-    """Render a local 48 kHz Stereo preview WAV into .cache/previews/ for instant browser playback."""
-    mode = (body.get("mode") or "bbl").strip().lower()
-    preset = (body.get("preset") or "cinewhoop").strip().lower()
-    style = (body.get("style") or "cinematic").strip().lower()
-    tuning = body.get("tuning") if isinstance(body.get("tuning"), dict) else None
+def _validate_run_job_payload(body: Any) -> Dict:
+    """Strictly validate /api/run-job payload BEFORE acquiring PIPELINE_LOCK."""
+    if not isinstance(body, dict):
+        raise BadRequestError("请求体必须是 JSON 对象")
+
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or len(raw_items) == 0:
+        raise BadRequestError("items 必须是非空数组")
+    items: List[Dict] = []
+    for idx, it in enumerate(raw_items):
+        if not isinstance(it, dict):
+            raise BadRequestError(f"items[{idx}] 必须是 JSON 对象")
+        items.append(it)
+
+    mode = body.get("mode", "bbl")
+    if not isinstance(mode, str) or mode.strip().lower() not in ("bbl", "log", "both"):
+        raise BadRequestError(f"不支持的处理路线: {mode!r}（仅支持 bbl / log / both）")
+    mode = mode.strip().lower()
+
+    preset = body.get("preset", "cinewhoop")
+    if not isinstance(preset, str) or preset.strip().lower() not in DRONE_PRESETS:
+        raise BadRequestError(f"不支持的机型预设: {preset!r}")
+    preset = preset.strip().lower()
+
+    style = body.get("style", "cinematic")
+    if not isinstance(style, str) or style.strip().lower() not in SOUND_PROFILES:
+        raise BadRequestError(f"不支持的听感风格: {style!r}")
+    style = style.strip().lower()
+
+    raw_tuning = body.get("tuning")
+    if raw_tuning is not None and not isinstance(raw_tuning, dict):
+        raise BadRequestError("tuning 必须是对象或 null")
+    _, normalized_tuning = resolve_tuning(style, raw_tuning)
+
+    keep_versions = bool(body.get("keep_versions", False))
+    return {
+        "items": items,
+        "mode": mode,
+        "preset": preset,
+        "style": style,
+        "tuning": normalized_tuning,
+        "keep_versions": keep_versions,
+    }
+
+
+def _build_preview_cache_token(
+    use_kind: str,
+    src_sig: Tuple,
+    mp4_sigs: Tuple,
+    preset: str,
+    style: str,
+    norm_tuning: Dict[str, float],
+    full_render: bool,
+    eff_start: float,
+    eff_clip: Optional[float],
+    fusion_status: str,
+) -> str:
+    payload = {
+        "v": ENGINE_CACHE_VERSION,
+        "kind": use_kind,
+        "src": src_sig,
+        "mp4": mp4_sigs,
+        "preset": preset,
+        "style": style,
+        "tun": {k: round(float(v), 4) for k, v in sorted(norm_tuning.items())},
+        "full": bool(full_render),
+        "st": round(float(eff_start), 3),
+        "clip": round(float(eff_clip), 3) if eff_clip is not None else None,
+        "fuse": fusion_status,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def _generate_preview_audio(body: Any) -> Dict:
+    """Render (or serve cached) local 48 kHz Stereo preview WAV for instant browser playback."""
+    t_wall0 = time.perf_counter()
+    if not isinstance(body, dict):
+        raise BadRequestError("试听请求体必须是 JSON 对象")
+
+    mode_raw = body.get("mode", "bbl")
+    preset_raw = body.get("preset", "cinewhoop")
+    style_raw = body.get("style", "cinematic")
+    if not isinstance(mode_raw, str) or not isinstance(preset_raw, str) or not isinstance(style_raw, str):
+        raise BadRequestError("mode / preset / style 必须是字符串")
+
+    mode = mode_raw.strip().lower()
+    preset = preset_raw.strip().lower()
+    style = style_raw.strip().lower()
+    if mode not in ("bbl", "log", "both"):
+        raise BadRequestError(f"不支持的试听路线: {mode}")
+    if preset not in DRONE_PRESETS:
+        raise BadRequestError(f"不支持的机型预设: {preset}")
+    if style not in SOUND_PROFILES:
+        raise BadRequestError(f"不支持的听感风格: {style}")
+
+    raw_tuning = body.get("tuning")
+    if raw_tuning is not None and not isinstance(raw_tuning, dict):
+        raise BadRequestError("tuning 必须是对象或 null")
+    _, norm_tuning = resolve_tuning(style, raw_tuning)
     full_render = bool(body.get("full", False))
 
     raw_clip = body.get("clip_duration_s", body.get("max_duration_s", 20.0))
@@ -522,32 +837,45 @@ def _generate_preview_audio(body: Dict) -> Dict:
     req_start: Optional[float] = None
     if raw_start is not None and str(raw_start).strip() != "":
         try:
-            req_start = max(0.0, float(raw_start))
-        except (TypeError, ValueError):
-            req_start = None
+            fv = float(raw_start)
+            if not math.isfinite(fv) or fv < 0.0:
+                raise BadRequestError("试听起点秒数必须是非负有效数字")
+            req_start = fv
+        except ValueError:
+            raise BadRequestError("试听起点秒数格式无效")
 
-    bbl_path = (body.get("bbl_path") or "").strip()
-    log_path = (body.get("log_path") or "").strip()
+    bbl_path = body.get("bbl_path", "")
+    log_path = body.get("log_path", "")
+    bbl_path = bbl_path.strip() if isinstance(bbl_path, str) else ""
+    log_path = log_path.strip() if isinstance(log_path, str) else ""
     mp4_paths = _extract_item_mp4_paths(body)
 
-    # Decide which source to preview
+    # Decide preview source; in 'both' mode honor explicit preview_source ('bbl' | 'log')
+    pref_src = body.get("preview_source")
+    pref_src = pref_src.strip().lower() if isinstance(pref_src, str) else ""
     use_kind = mode
     if mode == "both":
-        if bbl_path and os.path.isfile(bbl_path):
+        if pref_src == "log" and log_path and os.path.isfile(log_path):
+            use_kind = "log"
+        elif pref_src == "bbl" and bbl_path and os.path.isfile(bbl_path):
+            use_kind = "bbl"
+        elif bbl_path and os.path.isfile(bbl_path):
             use_kind = "bbl"
         elif log_path and os.path.isfile(log_path):
             use_kind = "log"
         else:
             raise RuntimeError("请先选择有效的 .bbl 黑匣子或遥控器 .log 日志后再试听")
 
-    token = uuid.uuid4().hex[:14]
-    out_wav = os.path.join(PREVIEW_DIR, f"preview_{token}.wav")
     auto_start = False
+    start_clamped = False
+    fusion_status = "not_applicable"
+    fusion_message = ""
+    cache_hit = False
 
     if use_kind == "bbl":
         if not bbl_path or not os.path.isfile(bbl_path):
             raise RuntimeError("请先选择有效的 .bbl 黑匣子文件")
-        bbl_data = parse_bbl(bbl_path)
+        bbl_data = _get_cached_bbl(bbl_path)
         full_dur = float(bbl_data.duration_s)
         if full_render:
             eff_start = 0.0
@@ -557,22 +885,51 @@ def _generate_preview_audio(body: Dict) -> Dict:
                 eff_start = find_active_flight_start(bbl_data.t_s, np.mean(bbl_data.motor_norm, axis=1), clip_dur)
                 auto_start = True
             else:
-                eff_start = min(req_start, max(0.0, full_dur - 1.0))
+                max_st = max(0.0, full_dur - min(clip_dur, 1.0))
+                if req_start > max_st:
+                    eff_start = max(0.0, full_dur - min(clip_dur, full_dur))
+                    start_clamped = True
+                else:
+                    eff_start = req_start
             eff_clip = clip_dur
-        res = synthesize_from_bbl(
-            bbl_path,
-            out_wav,
-            preset=preset,
-            style=style,
-            tuning=tuning,
-            bbl_data=bbl_data,
-            start_s=eff_start,
-            clip_duration_s=eff_clip,
+
+        token = _build_preview_cache_token(
+            "bbl", _file_sig(bbl_path), (), preset, style, norm_tuning, full_render, eff_start, eff_clip, fusion_status
         )
+        out_wav = os.path.join(PREVIEW_DIR, f"preview_{token}.wav")
+        meta_path = os.path.join(PREVIEW_DIR, f"preview_{token}.meta.json")
+        if os.path.isfile(out_wav) and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    res = json.load(mf)
+                os.utime(out_wav, None)
+                cache_hit = True
+            except Exception:
+                res = None
+        else:
+            res = None
+
+        if res is None:
+            res = synthesize_from_bbl(
+                bbl_path,
+                out_wav,
+                preset=preset,
+                style=style,
+                tuning=norm_tuning,
+                bbl_data=bbl_data,
+                start_s=eff_start,
+                clip_duration_s=eff_clip,
+            )
+            try:
+                with open(meta_path, "w", encoding="utf-8") as mf:
+                    json.dump(res, mf, ensure_ascii=False)
+            except OSError:
+                pass
+
     elif use_kind == "log":
         if not log_path or not os.path.isfile(log_path):
             raise RuntimeError("请先选择有效的遥控器 .log 日志文件")
-        parsed_log = parse_flylog_ext(log_path)
+        parsed_log = _get_cached_log(log_path)
         t_log = parsed_log["t_s"]
         full_dur = float(t_log[-1])
         if full_render:
@@ -584,23 +941,27 @@ def _generate_preview_audio(body: Dict) -> Dict:
                 eff_start = find_active_flight_start(t_log, thr_01, clip_dur)
                 auto_start = True
             else:
-                eff_start = min(req_start, max(0.0, full_dur - 1.0))
+                max_st = max(0.0, full_dur - min(clip_dur, 1.0))
+                if req_start > max_st:
+                    eff_start = max(0.0, full_dur - min(clip_dur, full_dur))
+                    start_clamped = True
+                else:
+                    eff_start = req_start
             eff_clip = clip_dur
 
-        # Try O4 2000Hz gyro fusion automatically when a valid DJI O4 MP4 is also selected
+        # Explicit O4 gyro fusion status (P1-12: never silently swallow alignment failure)
         o4_fusion = None
         valid_mp4s = [p for p in mp4_paths if os.path.isfile(p)]
-        if valid_mp4s:
+        mp4_sigs: Tuple = ()
+        if not valid_mp4s:
+            fusion_status = "no_video"
+            fusion_message = "未选 DJI O4 原片，当前为纯遥控器日志试听（选入 O4 原片可自动启用 2000 Hz 陀螺仪融合）"
+        else:
+            mp4_sigs = tuple(_file_sig(p) for p in valid_mp4s)
             try:
-                al = align_flylog_to_o4(
-                    valid_mp4s,
-                    log_path,
-                    CACHE_DIR,
-                    response_comp_ms=FIXED_RESPONSE_COMP_MS,
-                    return_o4_omega=True,
-                )
-                t_o4, w_o4 = al.pop("_o4_omega")
-                R_o4 = al.pop("_R_o4_to_body", None)
+                al = _get_cached_log_o4_align(valid_mp4s, log_path)
+                t_o4, w_o4 = al["_o4_omega"]
+                R_o4 = al.get("_R_o4_to_body")
                 o4_fusion = {
                     "t_o4": t_o4,
                     "w_o4": w_o4,
@@ -608,26 +969,61 @@ def _generate_preview_audio(body: Dict) -> Dict:
                     "R_o4_to_body": R_o4,
                     "rot_confidence": al.get("rot_confidence", 0.0),
                 }
-            except Exception:
+                # Verify overlap inside requested preview clip
+                clip_end = full_dur if eff_clip is None else min(full_dur, eff_start + eff_clip)
+                ov_lo = max(eff_start - al["offset_s"], float(t_o4[0]))
+                ov_hi = min(clip_end - al["offset_s"], float(t_o4[-1]))
+                if (ov_hi - ov_lo) < 0.25 * max(0.5, clip_end - eff_start):
+                    fusion_status = "insufficient_overlap"
+                    fusion_message = "当前试听片段与 O4 视频重叠不足，已自动回退为纯遥控器日志试听"
+                else:
+                    fusion_status = "active"
+                    fusion_message = f"已融合 O4 2000Hz 机载陀螺仪（偏移 {al['offset_ms']:+.1f} ms，坐标系置信度 {int(round(al.get('rot_confidence', 0)*100))}%）"
+            except Exception as e:
                 o4_fusion = None
+                fusion_status = "alignment_failed"
+                fusion_message = f"O4 陀螺仪对齐失败，已降级为纯遥控器日志试听（正式合并前需解决对齐）：{_fmt_exc(e)}"
 
-        res = synthesize_from_flylog(
-            log_path,
-            out_wav,
-            preset=preset,
-            style=style,
-            tuning=tuning,
-            o4_fusion=o4_fusion,
-            start_s=eff_start,
-            clip_duration_s=eff_clip,
-            parsed_log=parsed_log,
+        token = _build_preview_cache_token(
+            "log", _file_sig(log_path), mp4_sigs, preset, style, norm_tuning, full_render, eff_start, eff_clip, fusion_status
         )
-    else:
-        raise RuntimeError(f"不支持的试听路线: {mode}")
+        out_wav = os.path.join(PREVIEW_DIR, f"preview_{token}.wav")
+        meta_path = os.path.join(PREVIEW_DIR, f"preview_{token}.meta.json")
+        if os.path.isfile(out_wav) and os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    res = json.load(mf)
+                os.utime(out_wav, None)
+                cache_hit = True
+            except Exception:
+                res = None
+        else:
+            res = None
 
-    _prune_old_previews()
+        if res is None:
+            res = synthesize_from_flylog(
+                log_path,
+                out_wav,
+                preset=preset,
+                style=style,
+                tuning=norm_tuning,
+                o4_fusion=o4_fusion,
+                start_s=eff_start,
+                clip_duration_s=eff_clip,
+                parsed_log=parsed_log,
+            )
+            try:
+                with open(meta_path, "w", encoding="utf-8") as mf:
+                    json.dump(res, mf, ensure_ascii=False)
+            except OSError:
+                pass
+    else:
+        raise BadRequestError(f"不支持的试听路线: {mode}")
+
+    _prune_old_previews(protect_path=out_wav)
     actual_start = round(float(eff_start), 2)
     actual_end = round(min(full_dur, actual_start + float(res["duration_s"])), 2)
+    total_ms = int(round((time.perf_counter() - t_wall0) * 1000.0))
     return {
         "token": token,
         "audio_url": f"/api/preview-audio?token={token}",
@@ -635,59 +1031,64 @@ def _generate_preview_audio(body: Dict) -> Dict:
         "start_s": actual_start,
         "end_s": actual_end,
         "auto_start": auto_start,
+        "start_clamped": start_clamped,
         "duration_s": res["duration_s"],
         "full_duration_s": round(full_dur, 2),
         "is_partial": bool((not full_render) and (full_dur > res["duration_s"] + 0.25)),
-        "render_ms": res["render_ms"],
+        "render_ms": 0 if cache_hit else res["render_ms"],
+        "total_ms": total_ms,
+        "cache_hit": cache_hit,
         "sample_rate": res["sample_rate"],
         "channels": res["channels"],
-        "o4_fused": res["o4_fused"],
+        "o4_fused": bool(res.get("o4_fused", False)),
+        "fusion_status": fusion_status,
+        "fusion_message": fusion_message,
         "metrics": res["metrics"],
     }
 
 
-def _run_pipeline_worker(job_id: str, payload: Dict):
-    items = payload.get("items", [])
-    preset = (payload.get("preset") or "cinewhoop").strip().lower()
-    style = (payload.get("style") or "cinematic").strip().lower()
-    tuning = payload.get("tuning") if isinstance(payload.get("tuning"), dict) else None
-    mode = (payload.get("mode") or "bbl").strip().lower()  # bbl | log | both
-
+def _run_pipeline_worker(job_id: str, params: Dict):
     results = []
     failed = []
-    total = len(items)
     try:
-        if total == 0:
-            raise RuntimeError("未提交任何待处理素材")
-        if mode not in ("bbl", "log", "both"):
-            raise RuntimeError(f"不支持的处理路线: {mode}")
+        items = params["items"]
+        preset = params["preset"]
+        style = params["style"]
+        tuning = params["tuning"]
+        mode = params["mode"]
+        keep_versions = bool(params.get("keep_versions", False))
+        total = len(items)
 
         for idx, item in enumerate(items):
-            mp4_paths = _extract_item_mp4_paths(item)
-            bbl_path = (item.get("bbl_path") or "").strip()
-            log_path = (item.get("log_path") or "").strip()
-
-            display_name = (
-                f"{os.path.basename(mp4_paths[0])} (+{len(mp4_paths)-1}段合并)"
-                if len(mp4_paths) > 1
-                else (os.path.basename(mp4_paths[0]) if mp4_paths else f"第 {idx+1} 项")
-            )
-
+            display_name = f"第 {idx+1} 项"
             try:
+                mp4_paths = _extract_item_mp4_paths(item)
+                bbl_path = item.get("bbl_path", "")
+                log_path = item.get("log_path", "")
+                bbl_path = bbl_path.strip() if isinstance(bbl_path, str) else ""
+                log_path = log_path.strip() if isinstance(log_path, str) else ""
+
+                if mp4_paths:
+                    display_name = (
+                        f"{os.path.basename(mp4_paths[0])} (+{len(mp4_paths)-1}段合并)"
+                        if len(mp4_paths) > 1
+                        else os.path.basename(mp4_paths[0])
+                    )
+
                 _validate_source_videos(mp4_paths, idx)
+
+                primary_mp4 = mp4_paths[0]
+                base_dir = os.path.dirname(os.path.abspath(primary_mp4))
+                out_video_dir = os.path.join(base_dir, "output_video")
+                os.makedirs(out_video_dir, exist_ok=True)
+                stem = os.path.splitext(os.path.basename(primary_mp4))[0]
+                if len(mp4_paths) > 1:
+                    stem = f"{stem}_merged"
             except Exception as e:
                 err_msg = _fmt_exc(e)
                 _append_log(job_id, f"[跳过] ({idx+1}/{total}) {display_name}: {err_msg}")
                 failed.append({"item": display_name, "mode": mode, "error": err_msg})
                 continue
-
-            primary_mp4 = mp4_paths[0]
-            base_dir = os.path.dirname(os.path.abspath(primary_mp4))
-            out_video_dir = os.path.join(base_dir, "output_video")
-            os.makedirs(out_video_dir, exist_ok=True)
-            stem = os.path.splitext(os.path.basename(primary_mp4))[0]
-            if len(mp4_paths) > 1:
-                stem = f"{stem}_merged"
 
             sub_modes = []
             if mode == "both":
@@ -711,7 +1112,7 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                     current_item=f"({idx+1}/{total}) {display_name} [{sm.upper()}]",
                     progress=round(base_pct * 100, 1),
                 )
-                _append_log(job_id, f"=== 开始处理 ({idx+1}/{total}): {display_name} [模式: {sm} | 本地物理引擎] ===")
+                _append_log(job_id, f"=== 开始处理 ({idx+1}/{total}): {display_name} [模式: {sm} | 本地物理引擎 v4.5] ===")
                 if len(mp4_paths) > 1:
                     seg_list = " + ".join(os.path.basename(p) for p in mp4_paths)
                     _append_log(job_id, f"多段大疆原片直出合并序列: {seg_list}")
@@ -728,11 +1129,16 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                             tmp_wav = os.path.join(tmp_dir, f"{stem}_bbl.wav")
 
                             # 1) Decode BBL once & align 3D gyro
+                            _update_job(job_id, current_item=f"({idx+1}/{total}) {display_name} [BBL · 解码与对齐]")
                             bbl_data = parse_bbl(bbl_path)
                             align_info = align_bbl_to_o4(
                                 mp4_paths, bbl_path, CACHE_DIR, bbl_data=bbl_data, log_cb=log_cb
                             )
-                            _update_job(job_id, progress=round((base_pct + span_pct * 0.25) * 100, 1))
+                            _update_job(
+                                job_id,
+                                current_item=f"({idx+1}/{total}) {display_name} [BBL · 合成音频]",
+                                progress=round((base_pct + span_pct * 0.25) * 100, 1),
+                            )
 
                             # 2) Synthesize 48 kHz Stereo WAV locally in temp dir (no output_audio/)
                             synth_info = synthesize_from_bbl(
@@ -744,7 +1150,11 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                 bbl_data=bbl_data,
                                 log_cb=log_cb,
                             )
-                            _update_job(job_id, progress=round((base_pct + span_pct * 0.60) * 100, 1))
+                            _update_job(
+                                job_id,
+                                current_item=f"({idx+1}/{total}) {display_name} [BBL · 无损写入]",
+                                progress=round((base_pct + span_pct * 0.60) * 100, 1),
+                            )
 
                             # 3) Bit-exact MP4 box-level ALAC injection
                             mux_res = mux_aligned_audio(
@@ -753,6 +1163,7 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                 out_mp4,
                                 align_info["offset_s"],
                                 log_cb=log_cb,
+                                keep_versions=keep_versions,
                                 progress_cb=lambda p: _update_job(
                                     job_id, progress=round((base_pct + span_pct * (0.60 + 0.40 * p)) * 100, 1)
                                 ),
@@ -763,7 +1174,8 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                     "source_videos": mp4_paths,
                                     "segment_count": len(mp4_paths),
                                     "mode": "bbl",
-                                    "output_mp4": out_mp4,
+                                    "output_mp4": mux_res["output_path"],
+                                    "overwrote_existing": bool(mux_res.get("overwrote_existing", False)),
                                     "align": align_info,
                                     "synth": {
                                         "preset": preset,
@@ -782,7 +1194,8 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                             out_mp4 = os.path.join(out_video_dir, f"{stem}_log_audio.mp4")
                             tmp_wav = os.path.join(tmp_dir, f"{stem}_log.wav")
 
-                            # 1) Align stick-to-gyro first & extract O4 2000Hz gyro for cross-source fusion
+                            # 1) Align stick-to-gyro first & extract O4 2000Hz gyro + body rotation
+                            _update_job(job_id, current_item=f"({idx+1}/{total}) {display_name} [LOG · 对齐与坐标系校正]")
                             align_info = align_flylog_to_o4(
                                 mp4_paths,
                                 log_path,
@@ -800,7 +1213,11 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                 "R_o4_to_body": R_o4,
                                 "rot_confidence": align_info.get("rot_confidence", 0.0),
                             }
-                            _update_job(job_id, progress=round((base_pct + span_pct * 0.25) * 100, 1))
+                            _update_job(
+                                job_id,
+                                current_item=f"({idx+1}/{total}) {display_name} [LOG · 合成音频]",
+                                progress=round((base_pct + span_pct * 0.25) * 100, 1),
+                            )
 
                             # 2) Synthesize 48 kHz Stereo WAV locally with O4 2000Hz gyro fusion
                             synth_info = synthesize_from_flylog(
@@ -812,7 +1229,11 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                 o4_fusion=o4_fusion,
                                 log_cb=log_cb,
                             )
-                            _update_job(job_id, progress=round((base_pct + span_pct * 0.60) * 100, 1))
+                            _update_job(
+                                job_id,
+                                current_item=f"({idx+1}/{total}) {display_name} [LOG · 无损写入]",
+                                progress=round((base_pct + span_pct * 0.60) * 100, 1),
+                            )
 
                             # 3) Bit-exact MP4 box-level ALAC injection
                             mux_res = mux_aligned_audio(
@@ -821,6 +1242,7 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                 out_mp4,
                                 align_info["offset_s"],
                                 log_cb=log_cb,
+                                keep_versions=keep_versions,
                                 progress_cb=lambda p: _update_job(
                                     job_id, progress=round((base_pct + span_pct * (0.60 + 0.40 * p)) * 100, 1)
                                 ),
@@ -831,7 +1253,8 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                     "source_videos": mp4_paths,
                                     "segment_count": len(mp4_paths),
                                     "mode": "log",
-                                    "output_mp4": out_mp4,
+                                    "output_mp4": mux_res["output_path"],
+                                    "overwrote_existing": bool(mux_res.get("overwrote_existing", False)),
                                     "align": align_info,
                                     "synth": {
                                         "preset": preset,
@@ -895,22 +1318,55 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _send_wav_with_range(self, wav_path: str):
-        file_size = os.path.getsize(wav_path)
-        range_hdr = self.headers.get("Range")
-        start = 0
-        end = file_size - 1
-        status = 200
-        if range_hdr and range_hdr.startswith("bytes="):
-            spec = range_hdr[6:].split(",", 1)[0].strip()
-            if "-" in spec:
+        try:
+            f = open(wav_path, "rb")
+        except OSError:
+            self._send_json({"error": "试听音频不存在或已被清理，请重新生成"}, 404)
+            return
+
+        try:
+            file_size = os.fstat(f.fileno()).st_size
+            if file_size <= 0:
+                self._send_json({"error": "试听音频文件为空"}, 404)
+                return
+
+            range_hdr = self.headers.get("Range")
+            start = 0
+            end = file_size - 1
+            status = 200
+            if range_hdr:
+                if not range_hdr.startswith("bytes="):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.end_headers()
+                    return
+                spec = range_hdr[6:].split(",", 1)[0].strip()
+                if "-" not in spec:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.end_headers()
+                    return
                 s_part, e_part = spec.split("-", 1)
-                if s_part == "" and e_part:
-                    length = int(e_part)
-                    start = max(0, file_size - length)
-                    end = file_size - 1
-                else:
-                    start = int(s_part) if s_part else 0
-                    end = int(e_part) if e_part else (file_size - 1)
+                s_part, e_part = s_part.strip(), e_part.strip()
+                try:
+                    if s_part == "" and e_part:
+                        length = int(e_part)
+                        if length <= 0:
+                            raise ValueError("non-positive suffix")
+                        start = max(0, file_size - length)
+                        end = file_size - 1
+                    elif s_part != "":
+                        start = int(s_part)
+                        end = int(e_part) if e_part else (file_size - 1)
+                        if start < 0 or end < 0:
+                            raise ValueError("negative bound")
+                    else:
+                        raise ValueError("empty range")
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.end_headers()
+                    return
                 if start >= file_size or start > end:
                     self.send_response(416)
                     self.send_header("Content-Range", f"bytes */{file_size}")
@@ -919,17 +1375,16 @@ class Handler(BaseHTTPRequestHandler):
                 end = min(end, file_size - 1)
                 status = 206
 
-        length = end - start + 1
-        self.send_response(status)
-        self.send_header("Content-Type", "audio/wav")
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-store")
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-        self.send_header("Content-Length", str(length))
-        self.end_headers()
+            length = end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Content-Length", str(length))
+            self.end_headers()
 
-        with open(wav_path, "rb") as f:
             f.seek(start)
             rem = length
             while rem > 0:
@@ -941,6 +1396,8 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     break
                 rem -= len(chunk)
+        finally:
+            f.close()
 
     def _validate_host(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
@@ -959,10 +1416,22 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _read_json(self) -> Dict:
-        cl = int(self.headers.get("Content-Length", "0"))
-        if cl <= 0:
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            cl = int(raw_cl)
+        except ValueError:
+            raise BadRequestError("无效的 Content-Length 请求头")
+        if cl < 0 or cl > MAX_JSON_BODY_BYTES:
+            raise BadRequestError(f"请求体过大或无效（最大允许 {MAX_JSON_BODY_BYTES // 1024} KB）")
+        if cl == 0:
             return {}
-        return json.loads(self.rfile.read(cl).decode("utf-8"))
+        try:
+            data = json.loads(self.rfile.read(cl).decode("utf-8"))
+        except Exception as e:
+            raise BadRequestError(f"JSON 解析失败: {e}")
+        if not isinstance(data, dict):
+            raise BadRequestError("请求体必须是 JSON 对象")
+        return data
 
     def do_GET(self):
         if not self._validate_host():
@@ -994,12 +1463,10 @@ class Handler(BaseHTTPRequestHandler):
                     env[k] = None
                     env["ok"] = False
                     env[f"{k}_err"] = _fmt_exc(e)
-            try:
-                import numpy as _np  # noqa
-                env["numpy"] = _np.__version__
-            except Exception:
-                env["numpy"] = None
+            env["numpy"] = getattr(np, "__version__", None)
+            if not env["numpy"]:
                 env["ok"] = False
+                env["numpy_err"] = "未检测到 NumPy"
             self._send_json(env)
             return
 
@@ -1061,9 +1528,10 @@ class Handler(BaseHTTPRequestHandler):
                             try:
                                 m = probe_video_info(vp)
                                 m["start_ts"] = _parse_dji_filename_ts(m["name"]) or os.path.getmtime(vp)
+                                m["probed"] = True
                                 metas.append(m)
-                            except Exception:
-                                metas.append({"path": vp, "name": os.path.basename(vp)})
+                            except Exception as e:
+                                metas.append({"path": vp, "name": os.path.basename(vp), "probed": False, "probe_err": _fmt_exc(e)})
                     metas.sort(
                         key=lambda m: (
                             _parse_dji_filename_ts(m.get("name", "")) or m.get("start_ts") or 0.0,
@@ -1097,7 +1565,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif kind == "log":
                     p = _pick_dialog(
                         "file",
-                        "选择 EdgeTX 遥控器日志 (fpvmux_log / flylog .log)",
+                        "选择 EdgeTX 遥控器日志 (fpvmux / flylog .log)",
                         [("遥控器日志", "*.log;*.LOG"), ("所有文件", "*.*")],
                     )
                 else:
@@ -1106,18 +1574,46 @@ class Handler(BaseHTTPRequestHandler):
                 if p and kind == "video" and os.path.isfile(p):
                     try:
                         meta = probe_video_info(p)
+                        meta["probed"] = True
                     except Exception:
                         pass
                 self._send_json({"path": p, "meta": meta})
                 return
 
+            if parsed.path == "/api/probe-videos":
+                raw_paths = body.get("paths")
+                if not isinstance(raw_paths, list):
+                    raise BadRequestError("paths 必须是字符串数组")
+                metas = []
+                for vp in raw_paths[:16]:
+                    if not isinstance(vp, str) or not vp.strip():
+                        continue
+                    vp_s = vp.strip()
+                    if not os.path.isfile(vp_s):
+                        metas.append({"path": vp_s, "name": os.path.basename(vp_s), "probed": False, "probe_err": "文件不存在"})
+                        continue
+                    try:
+                        m = probe_video_info(vp_s)
+                        m["start_ts"] = _parse_dji_filename_ts(m["name"]) or os.path.getmtime(vp_s)
+                        m["probed"] = True
+                        metas.append(m)
+                    except Exception as e:
+                        metas.append({"path": vp_s, "name": os.path.basename(vp_s), "probed": False, "probe_err": _fmt_exc(e)})
+                self._send_json({"metas": metas})
+                return
+
             if parsed.path == "/api/scan-folder":
-                folder = (body.get("folder") or "").strip()
-                res = scan_folder_and_pair(folder)
+                folder = body.get("folder", "")
+                if not isinstance(folder, str) or not folder.strip():
+                    raise BadRequestError("请提供有效的文件夹路径")
+                res = scan_folder_and_pair(folder.strip())
                 self._send_json(res)
                 return
 
             if parsed.path == "/api/preview-audio":
+                if PIPELINE_LOCK.locked():
+                    self._send_json({"error": "当前正在执行正式无损合并任务，请等待任务完成后再试听"}, 409)
+                    return
                 if not PREVIEW_LOCK.acquire(blocking=False):
                     self._send_json({"error": "正在渲染上一次试听音频，请稍候 1~2 秒"}, 409)
                     return
@@ -1129,6 +1625,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/run-job":
+                # P0-06: Validate payload strictly BEFORE acquiring global lock!
+                params = _validate_run_job_payload(body)
+                if PREVIEW_LOCK.locked():
+                    self._send_json({"error": "正在完成试听渲染，请 1 秒后再点击合并"}, 409)
+                    return
                 if not PIPELINE_LOCK.acquire(blocking=False):
                     self._send_json({"error": "当前已有任务正在执行，请等待当前任务结束后再开始新任务"}, 409)
                     return
@@ -1146,16 +1647,18 @@ class Handler(BaseHTTPRequestHandler):
                     }
                     _prune_old_jobs_locked()
                 try:
-                    th = threading.Thread(target=_run_pipeline_worker, args=(jid, body), daemon=True)
+                    th = threading.Thread(target=_run_pipeline_worker, args=(jid, params), daemon=True)
                     th.start()
-                except Exception:
+                except Exception as exc:
+                    _update_job(job_id=jid, status="error", error=_fmt_exc(exc))
                     PIPELINE_LOCK.release()
                     raise
                 self._send_json({"job_id": jid})
                 return
 
             if parsed.path == "/api/open-gyroflow":
-                fp = (body.get("path") or "").strip()
+                fp = body.get("path", "")
+                fp = fp.strip() if isinstance(fp, str) else ""
                 if not fp or not os.path.isfile(fp):
                     self._send_json({"error": "文件不存在"}, 400)
                     return
@@ -1165,7 +1668,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/open-folder":
-                fp = (body.get("path") or "").strip()
+                fp = body.get("path", "")
+                fp = fp.strip() if isinstance(fp, str) else ""
                 if not fp or not os.path.exists(fp):
                     self._send_json({"error": "路径不存在"}, 400)
                     return
@@ -1178,6 +1682,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": "Unknown API"}, 404)
+        except BadRequestError as e:
+            self._send_json({"error": _fmt_exc(e)}, 400)
         except Exception as e:
             self._send_json({"error": _fmt_exc(e), "trace": traceback.format_exc()}, 500)
 
