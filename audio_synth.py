@@ -1,23 +1,26 @@
 """
-Pure-NumPy 6-layer physically-grounded FPV quadcopter audio synthesis engine.
+Pure-NumPy v4 physically-grounded FPV quadcopter audio synthesis engine
+("Clean Cinematic Engine" — Resonant Aero-Propeller Comb + Organic Blade Pulse).
 
 Generates 48 kHz / 16-bit Stereo lossless WAV directly from Betaflight .bbl
 or EdgeTX .log (+ optional aligned DJI O4 2000 Hz gyro fusion), requiring zero
 external websites, zero browser automation, and zero dependencies beyond NumPy.
 
-Acoustic architecture (v3 — Aerodynamic Blade-Strut Pulse + Dynamic Chopped Air):
-  Layer 0: Unified FlightTelemetry (4-motor RPM + propwash + airflow + O4 fusion)
-  Layer 1: 4 independent aerodynamic blade-strut pulse oscillators (1x/2x shaft +
-           Chebyshev 1x..6x BPF pressure pulses + load/propwash-driven FM/AM jitter)
-  Layer 2: RPM-tracking broadband blade-tip & trailing-edge air noise strongly
-           amplitude-chopped by spinning blades (dynamic: clean in hover, opens on punch)
-  Layer 3: Dual-band physical propwash vortex-ring rip (low-mid flutter + mid-high
-           blade stall tear + punch-out chest thump)
-  Layer 4: Acoustic duct/frame body resonance H_body(f) + wind rush + subtle ESC detail
-           (with pluggable real-drone acoustic fingerprint calibration hook)
-  Layer 5: Natural near-field quad stereo field (M1..M4 layout, ITD, crossfeed, roll pan)
-  Layer 6: Cinematic mastering chain (35Hz HPF, warm tanh saturation, downward-only
-           compressor preserving idle-to-punch contrast, -1.5 dBFS soft true-peak limiter)
+v4.2 Acoustic Architecture (Built for Video Creation & Musical Pairing):
+  Layer 0: Unified FlightTelemetry (real physical RPM curves, gated propwash, active-clip finder)
+  Layer 1A (Aero-Resonant Hero): 4 independent cyclostationary turbulence sources sculpted by
+           real-time per-motor BPF harmonic resonator combs (1x..6x BPF, Q~10..15) — creates
+           authentic physical spinning-prop air tone with crystal pitch tracking & zero synth beep
+  Layer 1B (Crisp Blade Core): Subtle, softly phase-broadened 4-motor blade-pass harmonic pulses
+           that lock pitch clarity and mechanical crispness (controlled by motor_crispness)
+  Layer 2 (Accent, 0% capable): High-passed (>800 Hz) silky RPM-tracking blade-tip air rush
+           that stays invisible at idle/hover and blooms cleanly on high-speed flight
+  Layer 3 (Gated Accent, 0% capable): Threshold-gated vortex-ring propwash flutter & crisp
+           punch transient — dead silent during smooth hover, snappy on hard turns & dives
+  Layer 4: Acoustic body contour + dedicated 2.2-6.5 kHz de-harshness sculptor for
+           long-listen comfort and seamless BGM mixing (+ real-drone fingerprint hook)
+  Layer 5: Natural near-field quad stereo field (M1..M4 + subtle roll/yaw motion pan)
+  Layer 6: Throttle-breathing dynamic envelope + transparent -1.5 dBFS soft limiter
 """
 
 from dataclasses import dataclass
@@ -36,7 +39,7 @@ CHANNELS = 2
 
 
 # ---------------------------------------------------------------------------
-# Presets, Styles & Tuning Schema (Single Source of Truth for Backend & UI)
+# Presets, 4 Video-Creator Styles & 9-Slider Tuning Schema (Single Source of Truth)
 # ---------------------------------------------------------------------------
 
 DRONE_PRESETS: Dict[str, Dict] = {
@@ -44,129 +47,244 @@ DRONE_PRESETS: Dict[str, Dict] = {
         "label": "2–3.5 寸涵道机（Pavo20 Pro II）",
         "short": "2–3.5 寸涵道机",
         "blades": 3,
-        # Real 2" 4S ducted 3-blade mechanical RPM curve under load:
-        # Idle ~3,500 RPM (BPF ~175 Hz) -> Hover (m~0.38) ~10,800 RPM (BPF ~540 Hz) -> Full ~18,800 RPM (BPF ~940 Hz)
-        "rpm_idle": 3500.0,
-        "rpm_max": 18800.0,
-        "rpm_curve": 0.72,
-        "motor_tau_up": 0.020,
-        "motor_tau_down": 0.048,
-        "detune": [-0.012, 0.008, -0.005, 0.014],
-        "pulse_skew": 0.30,
-        "pulse_drive": 1.55,
-        # [shaft_1x, shaft_2x, bpf_1x..bpf_6x]
-        "harm_base": [0.22, 0.11, 1.00, 0.52, 0.28, 0.15, 0.08, 0.04],
-        "harm_load_boost": [0.08, 0.06, 0.00, 0.36, 0.32, 0.24, 0.16, 0.10],
-        # Ducted cavity resonance EQ: lush 160-650Hz body + clean 1-3kHz blade presence + silky >4.5kHz roll-off
-        "body_eq_hz": [30, 70, 140, 240, 390, 580, 950, 1600, 2800, 4800, 8000, 13000, 20000, 24000],
-        "body_eq_db": [-14, -3.0, 2.2, 4.6, 3.0, 3.2, 1.0, 0.8, -1.6, -5.2, -9.8, -14.5, -20.0, -26.0],
-        "duct_resonance": 1.0,
-        "propwash_band_hz": (110.0, 460.0),
-        "propwash_tear_hz": (650.0, 2600.0),
-        "blade_air_center_mul": 2.5,
-        "esc_freq_mul": 7.0,
+        # Calibrated 2" 4S ducted 3-blade aerodynamic sweep:
+        # Idle ~4,800 RPM (BPF ~240 Hz) -> Hover (m~0.38) ~13,000 RPM (BPF ~650 Hz)
+        # Climb (m~0.60) ~18,000 RPM (BPF ~900 Hz) -> Full ~26,500 RPM (BPF ~1,325 Hz)
+        "rpm_idle": 4800.0,
+        "rpm_max": 26500.0,
+        "rpm_curve": 0.94,
+        "motor_tau_up": 0.013,
+        "motor_tau_down": 0.035,
+        "detune": [-0.008, 0.006, -0.004, 0.009],
+        # Resonant Aero-Comb harmonic weights [0.5x(shaft), 1x, 2x, 3x, 4x, 5x, 6x BPF]
+        "comb_weights": [0.16, 1.00, 0.68, 0.42, 0.25, 0.14, 0.075],
+        "comb_q": 12.0,
+        # Subtle crisp blade core weights [shaft_1x, bpf_1x, bpf_2x, bpf_3x, bpf_4x, bpf_5x]
+        "pulse_weights": [0.06, 0.72, 0.56, 0.30, 0.15, 0.07],
+        # Clean ducted acoustic body contour
+        "body_eq_hz": [35, 80, 160, 260, 440, 780, 1400, 2400, 4200, 7500, 12500, 20000, 24000],
+        "body_eq_db": [-16, -5.5, 0.2, 2.4, 1.6, 1.2, 0.6, -0.8, -2.4, -5.2, -9.5, -15.0, -21.0],
+        "body_center_hz": 265.0,
+        "pw_band_hz": (300.0, 2200.0),
+        "punch_band_hz": (110.0, 260.0),
+        "air_hpf_hz": 850.0,
+        "air_center_mul": 3.0,
     },
     "tinywhoop": {
         "label": "65–75 mm 小圈机（Caddx P18）",
         "short": "65–75 mm 小圈机",
         "blades": 3,
-        "rpm_idle": 5600.0,
-        "rpm_max": 26500.0,
-        "rpm_curve": 0.74,
-        "motor_tau_up": 0.014,
-        "motor_tau_down": 0.034,
-        "detune": [-0.015, 0.010, -0.006, 0.017],
-        "pulse_skew": 0.28,
-        "pulse_drive": 1.45,
-        "harm_base": [0.16, 0.09, 1.00, 0.48, 0.24, 0.13, 0.07, 0.035],
-        "harm_load_boost": [0.06, 0.05, 0.00, 0.32, 0.28, 0.20, 0.13, 0.08],
-        "body_eq_hz": [30, 90, 180, 340, 580, 960, 1650, 2900, 5000, 8500, 13500, 20000, 24000],
-        "body_eq_db": [-18, -7.5, -1.5, 2.4, 3.2, 2.6, 1.0, -1.5, -5.2, -9.8, -15.0, -20.0, -26.0],
-        "duct_resonance": 0.80,
-        "propwash_band_hz": (150.0, 600.0),
-        "propwash_tear_hz": (850.0, 3200.0),
-        "blade_air_center_mul": 2.7,
-        "esc_freq_mul": 6.5,
+        # Agile 1S 65-75mm high-KV RPM:
+        # Idle ~6,800 RPM (BPF ~340 Hz) -> Hover ~16,800 RPM (BPF ~840 Hz) -> Full ~33,000 RPM
+        "rpm_idle": 6800.0,
+        "rpm_max": 33000.0,
+        "rpm_curve": 0.96,
+        "motor_tau_up": 0.011,
+        "motor_tau_down": 0.028,
+        "detune": [-0.010, 0.007, -0.005, 0.011],
+        "comb_weights": [0.10, 1.00, 0.62, 0.36, 0.20, 0.11, 0.055],
+        "comb_q": 13.0,
+        "pulse_weights": [0.04, 0.70, 0.52, 0.26, 0.12, 0.05],
+        "body_eq_hz": [35, 100, 200, 360, 650, 1150, 2000, 3400, 5600, 9000, 14000, 20000, 24000],
+        "body_eq_db": [-20, -9.5, -3.0, 1.2, 1.8, 1.4, 0.6, -1.2, -3.2, -6.5, -11.0, -16.5, -22.0],
+        "body_center_hz": 360.0,
+        "pw_band_hz": (400.0, 2600.0),
+        "punch_band_hz": (150.0, 320.0),
+        "air_hpf_hz": 1050.0,
+        "air_center_mul": 3.1,
     },
     "freestyle": {
         "label": "4–5 寸花飞机",
         "short": "4–5 寸花飞机",
         "blades": 3,
-        "rpm_idle": 2300.0,
-        "rpm_max": 14000.0,
-        "rpm_curve": 0.70,
-        "motor_tau_up": 0.024,
-        "motor_tau_down": 0.056,
-        "detune": [-0.010, 0.008, -0.005, 0.012],
-        "pulse_skew": 0.38,
-        "pulse_drive": 1.85,
-        "harm_base": [0.28, 0.15, 1.00, 0.60, 0.36, 0.21, 0.12, 0.065],
-        "harm_load_boost": [0.14, 0.10, 0.00, 0.44, 0.40, 0.30, 0.22, 0.15],
-        "body_eq_hz": [30, 65, 130, 220, 380, 640, 1150, 2100, 3600, 6000, 10000, 15000, 24000],
-        "body_eq_db": [-10, -0.5, 3.6, 4.4, 2.4, 1.8, 1.4, 1.0, -1.4, -5.5, -10.5, -16.0, -24.0],
-        "duct_resonance": 0.35,
-        "propwash_band_hz": (80.0, 370.0),
-        "propwash_tear_hz": (500.0, 2400.0),
-        "blade_air_center_mul": 2.8,
-        "esc_freq_mul": 7.5,
+        # Authoritative 5" 6S prop sweep:
+        # Idle ~3,200 RPM (BPF ~160 Hz) -> Hover ~9,800 RPM (BPF ~490 Hz) -> Full ~20,500 RPM
+        "rpm_idle": 3200.0,
+        "rpm_max": 20500.0,
+        "rpm_curve": 0.92,
+        "motor_tau_up": 0.017,
+        "motor_tau_down": 0.044,
+        "detune": [-0.007, 0.005, -0.0035, 0.0075],
+        "comb_weights": [0.22, 1.00, 0.76, 0.50, 0.32, 0.18, 0.10],
+        "comb_q": 10.5,
+        "pulse_weights": [0.09, 0.74, 0.60, 0.34, 0.18, 0.09],
+        "body_eq_hz": [30, 70, 140, 220, 400, 740, 1350, 2400, 4200, 7500, 12500, 20000, 24000],
+        "body_eq_db": [-12, -2.5, 2.2, 3.2, 1.8, 1.2, 0.8, -0.6, -2.2, -5.5, -10.0, -15.5, -22.0],
+        "body_center_hz": 210.0,
+        "pw_band_hz": (220.0, 2000.0),
+        "punch_band_hz": (90.0, 220.0),
+        "air_hpf_hz": 720.0,
+        "air_center_mul": 3.2,
     },
 }
 
 SOUND_PROFILES: Dict[str, Dict] = {
     "cinematic": {
-        "label": "电影耐听（默认）",
-        "desc": "压低刺耳高频电调尖啸与乱风噪，突出扎实涵道共鸣、清晰四轴拍频与利落洗桨，出片或叠 BGM 俱佳",
+        "label": "电影引擎（默认）",
+        "desc": "以真实灵动的高转速桨叶共鸣为主角，只点缀轻盈丝滑切风与干脆洗桨，耐听且极易贴合 BGM 剪辑",
         "defaults": {
-            "body_warmth": 0.66,
-            "propwash": 0.60,
-            "wind_air": 0.46,
-            "esc_whine": 0.08,
+            "pitch_scale": 1.00,
+            "motor_crispness": 0.50,
+            "body_thickness": 0.38,
+            "air_whoosh": 0.22,
+            "propwash_rip": 0.38,
+            "deharsh": 0.62,
+            "dynamic_breath": 0.68,
             "stereo_width": 0.58,
             "loudness_db": 0.0,
         },
-        "hf_tilt_db": -1.5,
-        "sat_drive": 1.38,
-        "target_rms_dbfs": -14.2,
+        "target_rms_dbfs": -15.0,
+    },
+    "bgm_bed": {
+        "label": "BGM 氛围打底",
+        "desc": "专为配乐剪辑设计：强柔化 2.2–6.5 kHz 人声/旋律冲突区、清瘦低频让位鼓点，默认降音量做电影速度感铺底",
+        "defaults": {
+            "pitch_scale": 0.98,
+            "motor_crispness": 0.28,
+            "body_thickness": 0.20,
+            "air_whoosh": 0.18,
+            "propwash_rip": 0.24,
+            "deharsh": 0.84,
+            "dynamic_breath": 0.74,
+            "stereo_width": 0.50,
+            "loudness_db": -4.0,
+        },
+        "target_rms_dbfs": -15.4,
     },
     "realistic": {
         "label": "真实机载（GoPro 感）",
-        "desc": "更宽的切风频带与生猛的 4 电机拍频、叶片脉冲与洗桨撕裂，模拟无破音的真实机载麦克风",
+        "desc": "更清亮生猛的 4 电机微差拍频、更明显的切风速度感与洗桨撕裂瞬态，还原无破音的高清机载实拍感",
         "defaults": {
-            "body_warmth": 0.44,
-            "propwash": 0.80,
-            "wind_air": 0.78,
-            "esc_whine": 0.26,
+            "pitch_scale": 1.04,
+            "motor_crispness": 0.76,
+            "body_thickness": 0.46,
+            "air_whoosh": 0.50,
+            "propwash_rip": 0.72,
+            "deharsh": 0.24,
+            "dynamic_breath": 0.64,
             "stereo_width": 0.68,
             "loudness_db": 0.0,
         },
-        "hf_tilt_db": 2.8,
-        "sat_drive": 1.58,
-        "target_rms_dbfs": -13.6,
+        "target_rms_dbfs": -14.4,
     },
-    "aggressive": {
-        "label": "狂暴花飞冲击",
-        "desc": "强化急加速低频推力、凶猛洗桨撕裂瞬态与更宽立体声动态张力",
+    "pure": {
+        "label": "极简纯净跟手",
+        "desc": "极低风噪与洗桨干扰、油门音高响应干净利落，适合偏爱超纯净马达线条感的飞手或快速 AB 对比",
         "defaults": {
-            "body_warmth": 0.74,
-            "propwash": 0.94,
-            "wind_air": 0.64,
-            "esc_whine": 0.20,
-            "stereo_width": 0.76,
-            "loudness_db": 0.5,
+            "pitch_scale": 1.02,
+            "motor_crispness": 0.64,
+            "body_thickness": 0.26,
+            "air_whoosh": 0.04,
+            "propwash_rip": 0.12,
+            "deharsh": 0.46,
+            "dynamic_breath": 0.70,
+            "stereo_width": 0.48,
+            "loudness_db": 0.0,
         },
-        "hf_tilt_db": 0.8,
-        "sat_drive": 1.82,
-        "target_rms_dbfs": -13.0,
+        "target_rms_dbfs": -15.0,
     },
 }
 
-TUNING_META = [
-    {"key": "body_warmth", "label": "涵道/机身厚度", "min": 0.0, "max": 1.0, "step": 0.02, "unit": "%"},
-    {"key": "propwash", "label": "洗桨撕裂感", "min": 0.0, "max": 1.0, "step": 0.02, "unit": "%"},
-    {"key": "wind_air", "label": "切风/空气感", "min": 0.0, "max": 1.0, "step": 0.02, "unit": "%"},
-    {"key": "esc_whine", "label": "电调高频细节", "min": 0.0, "max": 1.0, "step": 0.02, "unit": "%"},
-    {"key": "stereo_width", "label": "立体声宽度", "min": 0.0, "max": 1.0, "step": 0.02, "unit": "%"},
-    {"key": "loudness_db", "label": "输出响度微调", "min": -6.0, "max": 3.0, "step": 0.5, "unit": "dB"},
+TUNING_META: List[Dict] = [
+    {
+        "key": "pitch_scale",
+        "label": "音高 / 转速倍率",
+        "min": 0.65,
+        "max": 1.45,
+        "step": 0.02,
+        "unit": "x",
+        "what": "整体拉高或压低四只电机与螺旋桨的基准音调。",
+        "left_right": "往左拉（<1.0×）：声音更低沉稳重，像大寸机；往右拉（>1.0×）：更轻盈高亢，像高 KV 敏捷小飞机。",
+        "tip": "觉得声音发闷像大风扇时往右拉到 1.05×–1.20×；觉得太尖细时往左压到 0.85×–0.95×。",
+    },
+    {
+        "key": "motor_crispness",
+        "label": "电机音色清脆度",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "控制螺旋桨气动共鸣与清脆机械谐波之间的质感平衡。",
+        "left_right": "往左拉：更偏柔和丝滑的空气涡轮感；往右拉：桨叶切音与油门线条更清脆犀利、抓耳跟手。",
+        "tip": "叠人声或抒情 BGM 建议 25%–45%；想突出穿越机酷炫引擎线条和推油爽感建议 50%–75%。",
+    },
+    {
+        "key": "body_thickness",
+        "label": "机身 / 低频厚度",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "调节 160–440 Hz 机身与涵道腔体共鸣带来的厚实力量感。",
+        "left_right": "往左拉：声音更清瘦轻快、彻底不闷；往右拉：中低频更饱满扎实、有大马力推背感。",
+        "tip": "视频要配重鼓点/电音 BGM 时拉低到 15%–30% 避免低频打架；裸声出片 35%–55% 最自然。",
+    },
+    {
+        "key": "air_whoosh",
+        "label": "切风 / 空气感",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "桨叶高速扫过空气时的丝滑高频风声（已做高通去浑浊，怠速几乎不响）。",
+        "left_right": "拉到 0%：彻底零风噪，极致纯净引擎声；往右拉：增强高速冲刺的速度感与真实机载空气感。",
+        "tip": "讨厌沙沙风声可直接降到 0%–20%；拍贴地穿行或俯冲时调到 25%–50% 很有临场感。",
+    },
+    {
+        "key": "propwash_rip",
+        "label": "洗桨 / 急转撕裂",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "急转弯、俯冲拉起或急刹切入乱流时的“哒哒/唰”撕裂冲击（平稳飞行自动静默不误触发）。",
+        "left_right": "拉到 0%：全程顺滑丝绸感；往右拉：急转弯和急拉油门的动作冲击力更生猛抓耳。",
+        "tip": "平稳航拍或室内运镜建议 15%–35%；花飞翻滚、急弯甩尾调到 50%–75% 特别带感。",
+    },
+    {
+        "key": "deharsh",
+        "label": "高频去刺耳柔化",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "专门柔化 2.2–6.5 kHz 最容易刮耳朵、听久发累的高频尖啸区。",
+        "left_right": "往左拉：保留更多生猛明亮的高频细节（贴近 GoPro 直出）；往右拉：越温润丝滑、越久听不累。",
+        "tip": "强烈建议出片保持 50%–70%；要叠 BGM 音乐或长时间播放拉到 75%–90% 瞬间顺耳高级。",
+    },
+    {
+        "key": "dynamic_breath",
+        "label": "油门呼吸反差",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "控制怠速/收油门时的安静程度，与猛推油门爆发瞬间的音量落差。",
+        "left_right": "往左拉：全程音量更平稳均匀；往右拉：收油门瞬间安静干净，一推油门爆发感十足。",
+        "tip": "视频创作推荐 60%–80%，能完美放大俯冲收油→拉升爆发的电影节奏与画面呼吸感。",
+    },
+    {
+        "key": "stereo_width",
+        "label": "立体声宽度",
+        "min": 0.0,
+        "max": 1.0,
+        "step": 0.02,
+        "unit": "%",
+        "what": "控制四只电机的左右声场开合度，以及翻滚/转向时的轻微声像流动。",
+        "left_right": "拉到 0%：居中凝聚的单声道感；往右拉：左右声场更开阔，转向翻滚更有空间包裹感。",
+        "tip": "手机外放与耳机兼顾推荐 45%–65%；不建议盲目拉满 100%，适中立体声最扎实不发虚。",
+    },
+    {
+        "key": "loudness_db",
+        "label": "输出响度微调",
+        "min": -12.0,
+        "max": 3.0,
+        "step": 0.5,
+        "unit": "dB",
+        "what": "整体调大或调小最终合成音轨的输出音量（内置防爆音保护）。",
+        "left_right": "往左拉（负 dB）：声音变轻，把主舞台让给配乐；往右拉（正 dB）：更饱满响亮。",
+        "tip": "裸声成片保持 0 dB 左右；如果打算剪辑时直接铺 BGM，提前降到 -4 到 -8 dB 超级省事。",
+    },
 ]
 
 
@@ -197,24 +315,87 @@ def resolve_tuning(style: str, overrides: Optional[Dict[str, float]] = None) -> 
 
 
 # ---------------------------------------------------------------------------
+# Active Flight Window Finder (For Fast 20s Preview)
+# ---------------------------------------------------------------------------
+
+def find_active_flight_start(
+    t_s: np.ndarray,
+    throttle_01: np.ndarray,
+    clip_duration_s: float = 20.0,
+) -> float:
+    """
+    Automatically pick an informative preview start time (seconds) that skips dead
+    on-ground idle while capturing takeoff/hover/climb/throttle-drop contrast.
+    """
+    if len(t_s) < 20:
+        return 0.0
+    total_dur = float(t_s[-1] - t_s[0])
+    clip_d = float(clip_duration_s)
+    if total_dur <= clip_d + 1.0:
+        return 0.0
+
+    fs_scan = 10.0
+    t_grid = np.arange(0.0, total_dur, 1.0 / fs_scan, dtype=np.float64)
+    thr = np.interp(t_grid, t_s - t_s[0], np.clip(throttle_01, 0.0, 1.0))
+    win_n = max(10, int(round(clip_d * fs_scan)))
+    if len(thr) <= win_n:
+        return 0.0
+
+    air_idxs = np.where(thr > 0.22)[0]
+    first_air_s = float(air_idxs[0] / fs_scan) if len(air_idxs) else 0.0
+
+    step = 5  # 0.5 s
+    best_score = -1e9
+    best_start = max(0.0, first_air_s - 0.8)
+    max_i = len(thr) - win_n
+
+    dthr = np.abs(np.diff(thr, prepend=thr[0])) * fs_scan
+    for i in range(0, max_i + 1, step):
+        seg = thr[i : i + win_n]
+        dseg = dthr[i : i + win_n]
+        air_frac = float(np.mean(seg > 0.16))
+        if air_frac < 0.45:
+            continue
+        p95 = float(np.percentile(seg, 95))
+        p15 = float(np.percentile(seg, 15))
+        dyn_span = p95 - p15
+        activity = float(np.std(seg)) + 0.35 * float(np.mean(dseg))
+        t_cand = i / fs_scan
+        early_bonus = 0.14 * math.exp(-max(0.0, t_cand - first_air_s) / 22.0)
+        lead_idle_pen = 0.25 if (first_air_s - t_cand) > 2.0 else 0.0
+        score = 0.65 * air_frac + 1.35 * dyn_span + 1.10 * activity + early_bonus - lead_idle_pen
+        if score > best_score:
+            best_score = score
+            best_start = t_cand
+
+    if abs(best_start - first_air_s) < 1.2 and first_air_s > 0.6:
+        best_start = max(0.0, first_air_s - 0.6)
+
+    best_start = min(best_start, max(0.0, total_dur - clip_d))
+    return round(float(best_start), 2)
+
+
+# ---------------------------------------------------------------------------
 # Flight Telemetry Normalization & Cross-Source O4 Fusion (Layer 0)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class FlightTelemetry:
-    """Uniform 250 Hz physical flight control state driving the 6-layer synth."""
+    """Uniform 250 Hz physical flight control state driving the v4 synth."""
     t_s: np.ndarray
     fs_ctrl: float
     duration_s: float
     motor_norm: np.ndarray          # (M, 4) [0, 1]
     rpm_mech: Optional[np.ndarray]  # (M, 4) optional real mechanical RPM from eRPM
     gyro_dps: np.ndarray            # (M, 3) [roll, pitch, yaw] deg/s
-    propwash: np.ndarray            # (M,) [0, 1]
-    punch: np.ndarray               # (M,) [0, 1]
-    airflow: np.ndarray             # (M,) [0, 1]
+    propwash: np.ndarray            # (M,) [0, 1] gated propwash intensity
+    punch: np.ndarray               # (M,) [0, 1] positive throttle punch transient
+    airflow: np.ndarray             # (M,) [0, 1] forward/maneuver air velocity proxy
     vbat_scale: np.ndarray          # (M,)
     source_kind: str                # "bbl" | "log"
     o4_fused: bool = False
+    trim_lead_s: float = 0.0
+    trim_dur_s: Optional[float] = None
 
 
 def _smooth_1d(x: np.ndarray, win_samples: int) -> np.ndarray:
@@ -250,7 +431,7 @@ def _asymmetric_smooth(x: np.ndarray, fs: float, tau_up: float, tau_down: float)
     return out
 
 
-def _bandpass_rms_ctrl(x: np.ndarray, fs: float, f_lo: float, f_hi: float, env_win_s: float = 0.07) -> np.ndarray:
+def _bandpass_rms_ctrl(x: np.ndarray, fs: float, f_lo: float, f_hi: float, env_win_s: float = 0.065) -> np.ndarray:
     n = len(x)
     if n < 16:
         return np.zeros(n, dtype=np.float64)
@@ -267,75 +448,111 @@ def _bandpass_rms_ctrl(x: np.ndarray, fs: float, f_lo: float, f_hi: float, env_w
     return np.sqrt(np.maximum(0.0, _smooth_1d(energy, int(round(env_win_s * fs)))))
 
 
+def _soft_gate_propwash(pw_raw: np.ndarray, threshold: float = 0.25, power: float = 1.35) -> np.ndarray:
+    above = np.maximum(0.0, pw_raw - threshold) / max(1e-4, 1.0 - threshold)
+    return np.clip(np.power(above, power), 0.0, 1.0)
+
+
+def _compute_window_slice(
+    full_dur: float,
+    start_s: Optional[float],
+    clip_duration_s: Optional[float],
+    max_duration_s: Optional[float],
+) -> Tuple[float, float, float, float]:
+    st = max(0.0, float(start_s)) if start_s is not None else 0.0
+    if st >= full_dur - 0.3:
+        st = max(0.0, full_dur - 1.0)
+    req_d = clip_duration_s if (clip_duration_s is not None and clip_duration_s > 0) else max_duration_s
+    if req_d is not None and req_d > 0:
+        ed = min(full_dur, st + float(req_d))
+    else:
+        ed = full_dur
+    exact_dur = max(0.3, ed - st)
+
+    if st <= 0.0 and ed >= full_dur - 1e-4:
+        return 0.0, full_dur, 0.0, full_dur
+
+    buf_start = max(0.0, st - 0.60)
+    buf_end = min(full_dur, ed + 0.30)
+    trim_lead = st - buf_start
+    return buf_start, buf_end, trim_lead, exact_dur
+
+
 def telemetry_from_bbl(
     bbl_data: BBLData,
     preset: str = "cinewhoop",
     max_duration_s: Optional[float] = None,
+    start_s: Optional[float] = None,
+    clip_duration_s: Optional[float] = None,
 ) -> FlightTelemetry:
     cfg = DRONE_PRESETS.get(preset, DRONE_PRESETS["cinewhoop"])
-    dur = float(bbl_data.duration_s)
-    if max_duration_s is not None and max_duration_s > 0:
-        dur = min(dur, float(max_duration_s))
+    full_dur = float(bbl_data.duration_s)
+    buf_start, buf_end, trim_lead, exact_dur = _compute_window_slice(
+        full_dur, start_s, clip_duration_s, max_duration_s
+    )
+    buf_dur = buf_end - buf_start
     fs_ctrl = 250.0
-    t_grid = np.arange(0.0, dur, 1.0 / fs_ctrl, dtype=np.float64)
-    if len(t_grid) < 25:
+    t_abs = np.arange(buf_start, buf_end, 1.0 / fs_ctrl, dtype=np.float64)
+    if len(t_abs) < 25:
         raise RuntimeError("黑匣子有效时长过短，无法合成音频")
 
-    m_raw = np.stack([np.interp(t_grid, bbl_data.t_s, bbl_data.motor_norm[:, c]) for c in range(4)], axis=1)
-    g_raw = np.stack([np.interp(t_grid, bbl_data.t_s, bbl_data.gyro_dps[:, c]) for c in range(3)], axis=1)
+    m_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.motor_norm[:, c]) for c in range(4)], axis=1)
+    g_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.gyro_dps[:, c]) for c in range(3)], axis=1)
 
     rpm_mech = None
     if bbl_data.erpm is not None:
-        rpm_mech = np.stack([np.interp(t_grid, bbl_data.t_s, bbl_data.erpm[:, c]) for c in range(4)], axis=1)
+        rpm_mech = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.erpm[:, c]) for c in range(4)], axis=1)
 
     m_smooth = _asymmetric_smooth(m_raw, fs_ctrl, cfg["motor_tau_up"], cfg["motor_tau_down"])
 
     if bbl_data.vbat is not None and len(bbl_data.vbat) > 10:
-        vb = np.interp(t_grid, bbl_data.t_s, bbl_data.vbat)
-        vb_ref = float(np.percentile(vb, 92))
+        vb = np.interp(t_abs, bbl_data.t_s, bbl_data.vbat)
+        vb_ref = float(np.percentile(bbl_data.vbat, 92))
         if vb_ref > 2.5:
-            vbat_scale = _smooth_1d(np.clip((vb / vb_ref) ** 0.75, 0.80, 1.06), int(0.4 * fs_ctrl))
+            vbat_scale = _smooth_1d(np.clip((vb / vb_ref) ** 0.72, 0.82, 1.05), int(0.4 * fs_ctrl))
         else:
-            vbat_scale = np.ones_like(t_grid)
+            vbat_scale = np.ones_like(t_abs)
     else:
-        vbat_scale = np.ones_like(t_grid)
+        vbat_scale = np.ones_like(t_abs)
 
     m_mean = np.mean(m_raw, axis=1, keepdims=True)
     m_diff = m_raw - m_mean
-    hf_motor = _bandpass_rms_ctrl(m_diff, fs_ctrl, 16.0, 110.0, env_win_s=0.075)
+    hf_motor = _bandpass_rms_ctrl(m_diff, fs_ctrl, 18.0, 110.0, env_win_s=0.060)
     g_acc = np.linalg.norm(np.gradient(g_raw, 1.0 / fs_ctrl, axis=0), axis=1)
-    g_acc_env = _smooth_1d(g_acc, int(0.075 * fs_ctrl))
-    m_spread = _smooth_1d(np.std(m_raw, axis=1), int(0.075 * fs_ctrl))
+    g_acc_env = _smooth_1d(g_acc, int(0.065 * fs_ctrl))
+    m_spread = _smooth_1d(np.std(m_raw, axis=1), int(0.065 * fs_ctrl))
+
     dthr = np.gradient(np.mean(m_smooth, axis=1), 1.0 / fs_ctrl)
-    punch_raw = np.clip(dthr / 2.0, 0.0, 1.0)
-    punch = _asymmetric_smooth(punch_raw, fs_ctrl, 0.012, 0.15)
+    punch_raw = np.clip((dthr - 0.16) / 1.80, 0.0, 1.0)
+    punch = _asymmetric_smooth(punch_raw, fs_ctrl, 0.010, 0.13)
 
-    in_flight = np.clip((np.mean(m_smooth, axis=1) - 0.05) / 0.14, 0.0, 1.0)
+    in_flight = np.clip((np.mean(m_smooth, axis=1) - 0.08) / 0.14, 0.0, 1.0)
     pw_raw = (
-        0.48 * np.clip(hf_motor / 0.036, 0.0, 1.4)
-        + 0.28 * np.clip(g_acc_env / 750.0, 0.0, 1.4)
-        + 0.24 * np.clip(m_spread / 0.12, 0.0, 1.4)
-        + 0.30 * punch
+        0.50 * np.clip(hf_motor / 0.040, 0.0, 1.35)
+        + 0.32 * np.clip(g_acc_env / 800.0, 0.0, 1.35)
+        + 0.20 * np.clip(m_spread / 0.13, 0.0, 1.35)
+        + 0.25 * punch
     ) * in_flight
-    propwash = np.clip(_asymmetric_smooth(pw_raw, fs_ctrl, 0.020, 0.14), 0.0, 1.0)
+    pw_gated = _soft_gate_propwash(pw_raw, threshold=0.25, power=1.35)
+    propwash = np.clip(_asymmetric_smooth(pw_gated, fs_ctrl, 0.015, 0.11), 0.0, 1.0)
 
-    tilt_proxy = np.zeros_like(t_grid)
+    tilt_proxy = np.zeros_like(t_abs)
     if bbl_data.quat is not None:
-        q = np.stack([np.interp(t_grid, bbl_data.t_s, bbl_data.quat[:, c]) for c in range(4)], axis=1)
+        q = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.quat[:, c]) for c in range(4)], axis=1)
         cos_tilt = np.clip(1.0 - 2.0 * (q[:, 1] ** 2 + q[:, 2] ** 2), -1.0, 1.0)
         tilt_proxy = np.clip(np.sqrt(np.maximum(0.0, 1.0 - cos_tilt * cos_tilt)), 0.0, 1.0)
     g_mag = np.linalg.norm(g_raw, axis=1)
     air_raw = (
-        0.55 * np.mean(m_smooth, axis=1)
-        + 0.25 * tilt_proxy * in_flight
-        + 0.20 * np.clip(g_mag / 280.0, 0.0, 1.0) * in_flight
+        0.52 * np.mean(m_smooth, axis=1)
+        + 0.28 * tilt_proxy * in_flight
+        + 0.20 * np.clip(g_mag / 320.0, 0.0, 1.0) * in_flight
     )
-    airflow = np.clip(_asymmetric_smooth(air_raw, fs_ctrl, 0.07, 0.20), 0.0, 1.0)
+    airflow = np.clip(_asymmetric_smooth(air_raw, fs_ctrl, 0.06, 0.18), 0.0, 1.0)
 
     return FlightTelemetry(
-        t_s=t_grid,
+        t_s=t_abs - buf_start,
         fs_ctrl=fs_ctrl,
-        duration_s=dur,
+        duration_s=buf_dur,
         motor_norm=m_smooth,
         rpm_mech=rpm_mech,
         gyro_dps=g_raw,
@@ -345,15 +562,12 @@ def telemetry_from_bbl(
         vbat_scale=vbat_scale,
         source_kind="bbl",
         o4_fused=False,
+        trim_lead_s=trim_lead,
+        trim_dur_s=exact_dur if (trim_lead > 0.0 or exact_dur < buf_dur - 1e-3) else None,
     )
 
 
 def parse_flylog_ext(log_path: str) -> Dict:
-    """
-    Parse either legacy FPVSound flylog.lua (5 cols: t,thr,yaw,pitch,roll)
-    or open-source FPV Audio Mux fpvmux_log.lua (with '# FPVMUX_LOG' header
-    and optional telemetry cols: vbat, curr, fm).
-    """
     col_names: Optional[List[str]] = None
     rows: List[List[float]] = []
     with open(log_path, "r", encoding="utf-8", errors="replace") as f:
@@ -443,22 +657,27 @@ def telemetry_from_flylog(
     preset: str = "cinewhoop",
     o4_fusion: Optional[Dict] = None,
     max_duration_s: Optional[float] = None,
+    start_s: Optional[float] = None,
+    clip_duration_s: Optional[float] = None,
+    parsed_log: Optional[Dict] = None,
 ) -> FlightTelemetry:
     cfg = DRONE_PRESETS.get(preset, DRONE_PRESETS["cinewhoop"])
-    parsed = parse_flylog_ext(log_path)
+    parsed = parsed_log if parsed_log is not None else parse_flylog_ext(log_path)
     t_log = parsed["t_s"]
     sticks = parsed["sticks"]
 
-    dur = float(t_log[-1])
-    if max_duration_s is not None and max_duration_s > 0:
-        dur = min(dur, float(max_duration_s))
+    full_dur = float(t_log[-1])
+    buf_start, buf_end, trim_lead, exact_dur = _compute_window_slice(
+        full_dur, start_s, clip_duration_s, max_duration_s
+    )
+    buf_dur = buf_end - buf_start
     fs_ctrl = 250.0
-    t_grid = np.arange(0.0, dur, 1.0 / fs_ctrl, dtype=np.float64)
-    if len(t_grid) < 25:
+    t_abs = np.arange(buf_start, buf_end, 1.0 / fs_ctrl, dtype=np.float64)
+    if len(t_abs) < 25:
         raise RuntimeError("遥控器日志有效时长过短，无法合成音频")
 
-    s_interp = np.stack([np.interp(t_grid, t_log, sticks[:, c]) for c in range(4)], axis=1)
-    s_smooth = np.stack([_smooth_1d(s_interp[:, c], int(0.032 * fs_ctrl)) for c in range(4)], axis=1)
+    s_interp = np.stack([np.interp(t_abs, t_log, sticks[:, c]) for c in range(4)], axis=1)
+    s_smooth = np.stack([_smooth_1d(s_interp[:, c], int(0.028 * fs_ctrl)) for c in range(4)], axis=1)
 
     thr = np.clip((s_smooth[:, 0] + 1024.0) / 2048.0, 0.0, 1.0)
     yaw = np.clip(s_smooth[:, 1] / 1024.0, -1.0, 1.0)
@@ -469,10 +688,10 @@ def telemetry_from_flylog(
     d_pitch = np.clip(np.gradient(pitch, 1.0 / fs_ctrl) / 8.0, -0.35, 0.35)
     d_yaw = np.clip(np.gradient(yaw, 1.0 / fs_ctrl) / 8.0, -0.30, 0.30)
 
-    in_flight = np.clip((thr - 0.04) / 0.14, 0.0, 1.0)
-    r_eff = (0.14 * roll + 0.08 * d_roll) * in_flight
-    p_eff = (0.14 * pitch + 0.08 * d_pitch) * in_flight
-    y_eff = (0.11 * yaw + 0.05 * d_yaw) * in_flight
+    in_flight = np.clip((thr - 0.07) / 0.14, 0.0, 1.0)
+    r_eff = (0.12 * roll + 0.07 * d_roll) * in_flight
+    p_eff = (0.12 * pitch + 0.07 * d_pitch) * in_flight
+    y_eff = (0.09 * yaw + 0.05 * d_yaw) * in_flight
 
     m_virt = np.stack(
         [
@@ -486,14 +705,14 @@ def telemetry_from_flylog(
 
     o4_fused = False
     gyro_dps = np.stack([roll * 320.0, pitch * 320.0, yaw * 240.0], axis=1)
-    o4_hf_jitter = np.zeros_like(t_grid)
-    o4_acc_env = np.zeros_like(t_grid)
+    o4_hf_jitter = np.zeros_like(t_abs)
+    o4_acc_env = np.zeros_like(t_abs)
 
     if o4_fusion and o4_fusion.get("t_o4") is not None and o4_fusion.get("w_o4") is not None:
         t_o4 = np.asarray(o4_fusion["t_o4"], dtype=np.float64)
         w_o4 = np.asarray(o4_fusion["w_o4"], dtype=np.float64)
         off_s = float(o4_fusion.get("offset_s", 0.0))
-        t_query = t_grid - off_s
+        t_query = t_abs - off_s
         valid_mask = (t_query >= t_o4[0]) & (t_query <= t_o4[-1])
         if np.mean(valid_mask) >= 0.25 and len(t_o4) > 100:
             o4_fused = True
@@ -503,14 +722,14 @@ def telemetry_from_flylog(
             )
             vm = _smooth_1d(valid_mask.astype(np.float64), int(0.15 * fs_ctrl))
             gyro_dps = w_res * vm[:, None] + gyro_dps * (1.0 - vm[:, None])
-            o4_hf_jitter = _bandpass_rms_ctrl(w_res, fs_ctrl, 12.0, 95.0, env_win_s=0.07) * vm
+            o4_hf_jitter = _bandpass_rms_ctrl(w_res, fs_ctrl, 14.0, 95.0, env_win_s=0.060) * vm
             w_acc = np.linalg.norm(np.gradient(w_res, 1.0 / fs_ctrl, axis=0), axis=1)
-            o4_acc_env = _smooth_1d(w_acc, int(0.075 * fs_ctrl)) * vm
+            o4_acc_env = _smooth_1d(w_acc, int(0.065 * fs_ctrl)) * vm
 
             w_hp = w_res - np.stack([_smooth_1d(w_res[:, c], int(0.12 * fs_ctrl)) for c in range(3)], axis=1)
-            gx = np.clip(w_hp[:, 0] / 360.0, -0.16, 0.16) * vm * in_flight
-            gy = np.clip(w_hp[:, 1] / 360.0, -0.16, 0.16) * vm * in_flight
-            gz = np.clip(w_hp[:, 2] / 320.0, -0.12, 0.12) * vm * in_flight
+            gx = np.clip(w_hp[:, 0] / 380.0, -0.14, 0.14) * vm * in_flight
+            gy = np.clip(w_hp[:, 1] / 380.0, -0.14, 0.14) * vm * in_flight
+            gz = np.clip(w_hp[:, 2] / 340.0, -0.11, 0.11) * vm * in_flight
             m_virt[:, 0] += -gx + gy - gz
             m_virt[:, 1] += -gx - gy + gz
             m_virt[:, 2] += gx + gy + gz
@@ -519,53 +738,54 @@ def telemetry_from_flylog(
     m_virt = np.clip(m_virt, 0.0, 1.0)
     m_smooth = _asymmetric_smooth(m_virt, fs_ctrl, cfg["motor_tau_up"], cfg["motor_tau_down"])
 
-    vbat_scale = np.ones_like(t_grid)
+    vbat_scale = np.ones_like(t_abs)
     if parsed.get("vbat") is not None:
-        vb = np.interp(t_grid, t_log, parsed["vbat"])
-        vb_ref = float(np.percentile(vb, 92))
+        vb = np.interp(t_abs, t_log, parsed["vbat"])
+        vb_ref = float(np.percentile(parsed["vbat"], 92))
         if vb_ref > 2.5:
-            vbat_scale = _smooth_1d(np.clip((vb / vb_ref) ** 0.75, 0.80, 1.06), int(0.4 * fs_ctrl))
+            vbat_scale = _smooth_1d(np.clip((vb / vb_ref) ** 0.72, 0.82, 1.05), int(0.4 * fs_ctrl))
 
-    curr_load = np.zeros_like(t_grid)
+    curr_load = np.zeros_like(t_abs)
     if parsed.get("curr") is not None:
-        cr = np.interp(t_grid, t_log, parsed["curr"])
-        cr_p95 = max(5.0, float(np.percentile(cr, 95)))
+        cr = np.interp(t_abs, t_log, parsed["curr"])
+        cr_p95 = max(5.0, float(np.percentile(parsed["curr"], 95)))
         curr_load = np.clip(cr / cr_p95, 0.0, 1.2)
 
     dthr = np.gradient(thr, 1.0 / fs_ctrl)
-    punch = _asymmetric_smooth(np.clip(dthr / 1.9, 0.0, 1.0), fs_ctrl, 0.012, 0.15)
+    punch = _asymmetric_smooth(np.clip((dthr - 0.16) / 1.80, 0.0, 1.0), fs_ctrl, 0.010, 0.13)
     stick_activity = np.sqrt(roll * roll + pitch * pitch + 0.7 * yaw * yaw)
     stick_jerk = np.sqrt(d_roll * d_roll + d_pitch * d_pitch + d_yaw * d_yaw)
 
     if o4_fused:
         pw_raw = (
-            0.44 * np.clip(o4_hf_jitter / 15.0, 0.0, 1.4)
-            + 0.30 * np.clip(o4_acc_env / 720.0, 0.0, 1.4)
-            + 0.28 * punch
-            + 0.16 * np.clip(stick_jerk / 0.22, 0.0, 1.0)
-            + 0.12 * curr_load
+            0.42 * np.clip(o4_hf_jitter / 22.5, 0.0, 1.30)
+            + 0.30 * np.clip(o4_acc_env / 960.0, 0.0, 1.30)
+            + 0.24 * punch
+            + 0.12 * np.clip(stick_jerk / 0.28, 0.0, 1.0)
+            + 0.10 * curr_load
         ) * in_flight
     else:
         pw_raw = (
-            0.42 * np.clip(stick_jerk / 0.20, 0.0, 1.3)
-            + 0.32 * punch
-            + 0.26 * stick_activity
-            + 0.15 * curr_load
+            0.46 * np.clip(stick_jerk / 0.22, 0.0, 1.3)
+            + 0.30 * punch
+            + 0.24 * stick_activity
+            + 0.12 * curr_load
         ) * in_flight
-    propwash = np.clip(_asymmetric_smooth(pw_raw, fs_ctrl, 0.020, 0.15), 0.0, 1.0)
+    pw_gated = _soft_gate_propwash(pw_raw, threshold=0.25, power=1.35)
+    propwash = np.clip(_asymmetric_smooth(pw_gated, fs_ctrl, 0.015, 0.12), 0.0, 1.0)
 
     g_mag = np.linalg.norm(gyro_dps, axis=1)
     air_raw = (
-        0.55 * thr
-        + 0.25 * np.clip(g_mag / 280.0, 0.0, 1.0) * in_flight
+        0.54 * thr
+        + 0.26 * np.clip(g_mag / 320.0, 0.0, 1.0) * in_flight
         + 0.20 * np.maximum(stick_activity, curr_load) * in_flight
     )
-    airflow = np.clip(_asymmetric_smooth(air_raw, fs_ctrl, 0.07, 0.20), 0.0, 1.0)
+    airflow = np.clip(_asymmetric_smooth(air_raw, fs_ctrl, 0.06, 0.18), 0.0, 1.0)
 
     return FlightTelemetry(
-        t_s=t_grid,
+        t_s=t_abs - buf_start,
         fs_ctrl=fs_ctrl,
-        duration_s=dur,
+        duration_s=buf_dur,
         motor_norm=m_smooth,
         rpm_mech=None,
         gyro_dps=gyro_dps,
@@ -575,15 +795,16 @@ def telemetry_from_flylog(
         vbat_scale=vbat_scale,
         source_kind="log",
         o4_fused=o4_fused,
+        trim_lead_s=trim_lead,
+        trim_dur_s=exact_dur if (trim_lead > 0.0 or exact_dur < buf_dur - 1e-3) else None,
     )
 
 
 # ---------------------------------------------------------------------------
-# Fast Pure-NumPy float32 DSP Building Blocks (Zero Python Sample Loops)
+# Fast Pure-NumPy float32 DSP Building Blocks
 # ---------------------------------------------------------------------------
 
 def _upsample_ctrl_f32(arr_ctrl: np.ndarray, n_audio: int) -> np.ndarray:
-    """Fast uniform linear upsampling from control grid (len M) to audio grid (len N) in float32."""
     m = len(arr_ctrl)
     if m <= 1:
         return np.full(n_audio, float(arr_ctrl[0]) if m else 0.0, dtype=np.float32)
@@ -603,7 +824,6 @@ def _lowrate_bandlimited_noise_f32(
     f_hi: float,
     slope_db_per_oct: float = -2.0,
 ) -> np.ndarray:
-    """Generate <150 Hz bandlimited modulation noise at low rate and upsample to 48 kHz float32."""
     fs_low = max(400.0, f_hi * 4.5)
     n_low = max(64, int(math.ceil(n_audio * fs_low / float(sr_audio))) + 2)
     nfft = 1 << int(math.ceil(math.log2(n_low)))
@@ -623,9 +843,7 @@ def _lowrate_bandlimited_noise_f32(
 
 
 def _block_fft_filter_f32(x: np.ndarray, sr: int, gain_fn: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
-    """
-    Fast zero-phase block Overlap-Add FFT filter in float32 (N=2048, hop=512, 4-phase vectorized).
-    """
+    """Zero-phase block Overlap-Add FFT filter in float32 (N=2048, hop=512, 4-phase vectorized)."""
     is_1d = x.ndim == 1
     x2 = x[:, None] if is_1d else x
     n_samples, n_ch = x2.shape
@@ -668,26 +886,32 @@ def _block_fft_filter_f32(x: np.ndarray, sr: int, gain_fn: Callable[[np.ndarray]
     return res[:, 0] if is_1d else res
 
 
-def _ola_aerodynamic_layers_f32(
+def _ola_aero_comb_and_accents_f32(
     rng: np.random.Generator,
     n_samples: int,
     sr: int,
-    bpf_ctrl: np.ndarray,
+    motor_bpf_ctrl: np.ndarray,   # (M, 4) per-motor BPF Hz
+    motor_amp_ctrl: np.ndarray,   # (M, 4) per-motor breathing amplitude
+    motor_chop_list: List[np.ndarray],  # 4 x (N,) per-motor blade-pass chop envelopes
+    motor_pan_gains: List[Tuple[float, float]],  # 4 x (gL, gR)
     load_ctrl: np.ndarray,
     pw_ctrl: np.ndarray,
     punch_ctrl: np.ndarray,
     air_ctrl: np.ndarray,
     cfg: Dict,
     tun: Dict[str, float],
-    blade_chop_env: np.ndarray,
 ) -> np.ndarray:
     """
-    Unified single-pass float32 4-phase vectorized OLA spectral synthesizer for ALL broadband
-    aerodynamic layers simultaneously (Layer 2 Blade-Tip Air + Layer 3 Dual-Band Propwash +
-    Punch Thump + Forward Wind Rush). Eliminates 4 separate multi-million-sample FFT passes!
+    Unified High-Resolution (N=2048, hop=512 -> 23.4 Hz bin resolution) Physical Aero Engine:
+      - Layer 1A (Aero-Resonant Comb Hero): 4 independent cyclostationary turbulence streams
+        sculpted in real time by per-motor 0.5x + 1x..6x BPF Gaussian resonator combs.
+        Produces authentic physical spinning-propeller air resonance with razor-sharp RPM pitch
+        tracking, rich 4-motor beating, and ZERO pure-sine synth/organ whistle!
+      - Layer 2 (Accent, 0% capable): High-passed silky high-speed blade-tip air rush
+      - Layer 3 (Gated Accent, 0% capable): Threshold-gated vortex-ring propwash & punch impulse
     """
-    nfft = 1024
-    hop = 256  # 4-phase exact COLA
+    nfft = 2048
+    hop = 512  # 4-phase exact COLA
     win = np.hanning(nfft).astype(np.float32)
     ola_norm = np.float32(float(np.sum(win * win)) / float(hop))
 
@@ -696,178 +920,238 @@ def _ola_aerodynamic_layers_f32(
     total_len = (n_frames - 1) * hop + nfft
     pad_r = total_len - pad_l - n_samples
 
-    # Generate correlated stereo broadband source in float32 (healthy ~0.78 base correlation)
-    sw = float(tun["stereo_width"])
-    side_mix = np.float32(0.18 + 0.28 * sw)
-    mid_mix = np.float32(math.sqrt(max(0.1, 1.0 - float(side_mix) ** 2)))
-    n_mid = rng.standard_normal(total_len, dtype=np.float32)
-    n_s1 = rng.standard_normal(total_len, dtype=np.float32)
-    n_s2 = rng.standard_normal(total_len, dtype=np.float32)
-    src_L = n_mid * mid_mix + n_s1 * side_mix
-    src_R = n_mid * mid_mix + n_s2 * side_mix
-
-    # Separate lightly-correlated turbulence noise for propwash flutter
-    pw_mid = rng.standard_normal(total_len, dtype=np.float32)
-    pw_s = rng.standard_normal(total_len, dtype=np.float32)
-    pw_src_L = pw_mid * np.float32(0.86) + pw_s * np.float32(0.26 * sw)
-    pw_src_R = pw_mid * np.float32(0.86) - pw_s * np.float32(0.26 * sw)
-
-    # Frame-level control curves
     frame_centers = np.arange(n_frames) * hop + (nfft // 2) - pad_l
-    ctrl_pos = np.clip(frame_centers / max(1.0, float(n_samples - 1)), 0.0, 1.0) * (len(bpf_ctrl) - 1)
-    ctrl_idx = np.arange(len(bpf_ctrl), dtype=np.float64)
-    f_bpf = np.interp(ctrl_pos, ctrl_idx, bpf_ctrl).astype(np.float32)
+    ctrl_pos = np.clip(frame_centers / max(1.0, float(n_samples - 1)), 0.0, 1.0) * (len(load_ctrl) - 1)
+    ctrl_idx = np.arange(len(load_ctrl), dtype=np.float64)
+
+    f_bpf4 = np.stack([np.interp(ctrl_pos, ctrl_idx, motor_bpf_ctrl[:, c]) for c in range(4)], axis=1).astype(np.float32)
+    f_amp4 = np.stack([np.interp(ctrl_pos, ctrl_idx, motor_amp_ctrl[:, c]) for c in range(4)], axis=1).astype(np.float32)
+    f_bpf_avg = np.mean(f_bpf4, axis=1)
     f_load = np.interp(ctrl_pos, ctrl_idx, load_ctrl).astype(np.float32)
     f_pw = np.interp(ctrl_pos, ctrl_idx, pw_ctrl).astype(np.float32)
     f_punch = np.interp(ctrl_pos, ctrl_idx, punch_ctrl).astype(np.float32)
     f_air = np.interp(ctrl_pos, ctrl_idx, air_ctrl).astype(np.float32)
 
-    freqs = np.fft.rfftfreq(nfft, 1.0 / sr).astype(np.float32)
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr).astype(np.float32)  # (1025,)
     log_f = np.log2(np.maximum(freqs, np.float32(20.0)))
 
-    # Static propwash & wind spectral masks (computed once on 513 bins!)
-    pw_lo, pw_hi = cfg["propwash_band_hz"]
-    tear_lo, tear_hi = cfg["propwash_tear_hz"]
-    H_pw_low = (
-        (1.0 / np.sqrt(1.0 + (pw_lo / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / pw_hi) ** 6))
-        * np.power(np.maximum(freqs, 30.0) / 300.0, -1.8 / 6.0206)
-    ).astype(np.float32)
-    H_pw_tear = (
-        (1.0 / np.sqrt(1.0 + (tear_lo / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / tear_hi) ** 6))
-        * np.power(np.maximum(freqs, 100.0) / 1000.0, -1.5 / 6.0206)
-    ).astype(np.float32)
-    H_thump = (
-        (1.0 / np.sqrt(1.0 + (75.0 / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / 220.0) ** 6))
-    ).astype(np.float32)
-    H_wind = (
-        (1.0 / np.sqrt(1.0 + (160.0 / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / 3600.0) ** 6))
-        * np.power(np.maximum(freqs, 40.0) / 500.0, -4.0 / 6.0206)
-    ).astype(np.float32)
-    for h in (H_pw_low, H_pw_tear, H_thump, H_wind):
-        h[0] = 0.0
-        # Normalize RMS gain per mask so mixing weights are predictable
-        nrm = float(np.sqrt(np.mean(h * h)))
-        if nrm > 1e-6:
-            h /= np.float32(nrm)
+    comb_w = np.asarray(cfg["comb_weights"], dtype=np.float32)  # [0.5x, 1x, 2x, 3x, 4x, 5x, 6x]
+    harm_muls = np.asarray([0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
+    base_q = float(cfg["comb_q"])
+    crisp = float(tun["motor_crispness"])
+    air_knob = float(tun["air_whoosh"])
+    pw_knob = float(tun["propwash_rip"])
+    sw = float(tun["stereo_width"])
+    body_knob = float(tun["body_thickness"])
 
-    edges = (
-        (1.0 / np.sqrt(1.0 + (95.0 / np.maximum(freqs, 1.0)) ** 4))
-        * (1.0 / np.sqrt(1.0 + (freqs / 11500.0) ** 4))
-    ).astype(np.float32)
-    edges[0] = 0.0
+    # Tighter Q when crisp is higher -> sharper pitch focus; wider softer Q when crisp is lower -> velvety whoosh
+    q_eff = np.float32(base_q * (0.74 + 0.72 * crisp))
 
-    # Low-rate fast chaotic vortex-ring flutter envelopes (24..88 Hz) for propwash L/R
-    flut_L = np.clip(
-        0.42 + 0.98 * np.abs(_lowrate_bandlimited_noise_f32(rng, n_samples, sr, 24.0, 90.0, -1.0)),
-        0.10,
-        2.5,
-    ).astype(np.float32)
-    flut_R = np.clip(
-        0.42 + 0.98 * np.abs(_lowrate_bandlimited_noise_f32(rng, n_samples, sr, 22.0, 84.0, -1.0)),
-        0.10,
-        2.5,
-    ).astype(np.float32)
+    # Static upper-harmonic brightness tilt controlled by crispness
+    crisp_harm_tilt = np.asarray(
+        [
+            0.70 + 0.45 * body_knob,      # 0.5x shaft
+            1.00,                          # 1x BPF
+            0.55 + 0.72 * crisp,           # 2x BPF
+            0.35 + 0.95 * crisp,           # 3x BPF
+            0.22 + 1.05 * crisp,           # 4x BPF
+            0.15 + 1.05 * crisp,           # 5x BPF
+            0.10 + 1.00 * crisp,           # 6x BPF
+        ],
+        dtype=np.float32,
+    )
+    eff_comb_w = comb_w * crisp_harm_tilt
 
-    out_blade = np.zeros((total_len, 2), dtype=np.float32)
-    out_pw = np.zeros((total_len, 2), dtype=np.float32)
-    out_wind = np.zeros((total_len, 2), dtype=np.float32)
-
-    center_mul = np.float32(cfg["blade_air_center_mul"])
-    duct_res = np.float32(cfg["duct_resonance"])
-    pw_gain = np.float32(0.10 + 0.56 * float(tun["propwash"]))
-    tear_gain = np.float32(0.06 + 0.34 * float(tun["propwash"]))
-    punch_gain = np.float32(0.14 + 0.28 * float(tun["body_warmth"]))
-    wind_gain = np.float32(0.025 + 0.14 * float(tun["wind_air"]))
-
-    batch_sz = 512
+    # --- Layer 1A: 4 Independent Motors through Real-Time BPF Harmonic Comb ---
+    out_comb = np.zeros((total_len, 2), dtype=np.float32)
+    batch_sz = 256
     ar_nfft = np.arange(nfft)[None, :]
-    for b0 in range(0, n_frames, batch_sz):
-        b1 = min(n_frames, b0 + batch_sz)
-        starts = (np.arange(b0, b1) * hop)[:, None]
-        idx_mat = starts + ar_nfft
+    f_row = freqs[None, :]  # (1, 1025)
 
-        bpf_b = np.maximum(f_bpf[b0:b1], np.float32(110.0))[:, None]
-        load_b = f_load[b0:b1][:, None]
-        pw_b = f_pw[b0:b1][:, None]
-        punch_b = f_punch[b0:b1][:, None]
-        air_b = f_air[b0:b1][:, None]
+    for m_idx in range(4):
+        # Cyclostationary excitation: white turbulence modulated gently by spinning blade-pass envelope
+        raw_w = rng.standard_normal(n_samples).astype(np.float32)
+        chop_m = motor_chop_list[m_idx]
+        exc = raw_w * (np.float32(0.58) + np.float32(0.62) * chop_m)
+        exc_pad = np.pad(exc, (pad_l, pad_r), mode="constant")
+        del raw_w, exc
 
-        # Dynamic blade trailing-edge spectrum:
-        # Clean & organic duct idle breeze; blossoms crisply under high load & propwash!
-        c1 = np.log2(np.clip(bpf_b * np.float32(0.82), np.float32(125.0), np.float32(1100.0)))
-        g1 = (np.float32(0.36) + np.float32(0.42) * duct_res + np.float32(0.65) * pw_b) * np.exp(
-            np.float32(-0.5) * ((log_f[None, :] - c1) / np.float32(0.65)) ** 2
-        )
+        gL, gR = np.float32(motor_pan_gains[m_idx][0]), np.float32(motor_pan_gains[m_idx][1])
+        m_out = np.zeros(total_len, dtype=np.float32)
 
-        c2 = np.log2(np.clip(bpf_b * center_mul, np.float32(600.0), np.float32(4200.0)))
-        g2 = (np.float32(0.30) + np.float32(0.84) * (load_b * load_b) + np.float32(0.56) * pw_b) * np.exp(
-            np.float32(-0.5) * ((log_f[None, :] - c2) / np.float32(0.76)) ** 2
-        )
+        for b0 in range(0, n_frames, batch_sz):
+            b1 = min(n_frames, b0 + batch_sz)
+            starts = (np.arange(b0, b1) * hop)[:, None]
+            frames = exc_pad[starts + ar_nfft] * win[None, :]
+            F_in = np.fft.rfft(frames, axis=1)
 
-        c3 = np.log2(np.clip(bpf_b * np.float32(6.4), np.float32(2300.0), np.float32(8000.0)))
-        g3 = (np.float32(0.14) + np.float32(0.34) * (load_b * load_b) + np.float32(0.22) * pw_b) * np.exp(
-            np.float32(-0.5) * ((log_f[None, :] - c3) / np.float32(0.74)) ** 2
-        )
+            bpf_b = np.maximum(f_bpf4[b0:b1, m_idx], np.float32(110.0))[:, None]
+            amp_b = f_amp4[b0:b1, m_idx][:, None]
+            pw_b = f_pw[b0:b1][:, None]
 
-        H_blade = (g1 + g2 + g3) * edges[None, :]
+            # Slight resonant broadening under heavy propwash (authentic turbulent wake spread!)
+            bw_scale = (np.float32(1.0) + np.float32(0.45 * pw_knob) * pw_b) / q_eff
 
-        # Combined propwash + punch spectral filter per frame
-        H_pwp = (
-            (pw_b * pw_gain) * H_pw_low[None, :]
-            + (pw_b * tear_gain) * H_pw_tear[None, :]
-            + (punch_b * punch_gain) * H_thump[None, :]
-        )
-        H_w = (np.power(np.maximum(air_b, np.float32(0.0)), np.float32(1.45)) * wind_gain) * H_wind[None, :]
+            H_comb = np.zeros((b1 - b0, len(freqs)), dtype=np.float32)
+            for h_idx in range(len(harm_muls)):
+                fc = bpf_b * harm_muls[h_idx]
+                # Narrow physical bandwidth (min 20 Hz at idle, scales cleanly with Q*fc in flight)
+                sigma = np.maximum(np.float32(18.0), fc * bw_scale)
+                # Normalize peak height by 1/sqrt(sigma) so perceived energy stays consistent across RPM!
+                norm_h = eff_comb_w[h_idx] * np.sqrt(np.float32(65.0) / sigma)
+                z = (f_row - fc) / sigma
+                H_comb += norm_h * np.exp(np.float32(-0.5) * (z * z))
 
-        for ch, (s_arr, p_arr) in enumerate(((src_L, pw_src_L), (src_R, pw_src_R))):
-            fr_s = np.fft.rfft(s_arr[idx_mat] * win[None, :], axis=1)
-            fr_p = np.fft.rfft(p_arr[idx_mat] * win[None, :], axis=1)
+            # Mildly attenuate sub-90 Hz rumble inside comb
+            H_comb *= (freqs / np.sqrt(freqs * freqs + np.float32(85.0 * 85.0)))[None, :]
+            H_comb[:, 0] = 0.0
+            H_comb *= amp_b
 
-            rec_blade = np.fft.irfft(fr_s * H_blade, n=nfft, axis=1).astype(np.float32) * win[None, :]
-            rec_wind = np.fft.irfft(fr_s * H_w, n=nfft, axis=1).astype(np.float32) * win[None, :]
-            rec_pw = np.fft.irfft(fr_p * H_pwp, n=nfft, axis=1).astype(np.float32) * win[None, :]
-
-            ob = out_blade[:, ch]
-            ow = out_wind[:, ch]
-            op = out_pw[:, ch]
+            recon = np.fft.irfft(F_in * H_comb, n=nfft, axis=1).astype(np.float32) * win[None, :]
             for ph in range(4):
                 idxs = np.arange(ph, b1 - b0, 4)
                 if len(idxs) == 0:
                     continue
                 st0 = (b0 + ph) * hop
                 ed0 = st0 + len(idxs) * nfft
-                ob[st0:ed0] += rec_blade[idxs].reshape(-1)
-                ow[st0:ed0] += rec_wind[idxs].reshape(-1)
-                op[st0:ed0] += rec_pw[idxs].reshape(-1)
+                m_out[st0:ed0] += recon[idxs].reshape(-1)
 
-    blade_air = out_blade[pad_l : pad_l + n_samples] / ola_norm
-    pw_layer = out_pw[pad_l : pad_l + n_samples] / ola_norm
-    wind_layer = out_wind[pad_l : pad_l + n_samples] / ola_norm
+        out_comb[:, 0] += m_out * gL
+        out_comb[:, 1] += m_out * gR
+        del exc_pad, m_out
 
-    # Dynamic coupling: blade-air stays clean & tight at idle/hover, swells crisply on climb & chop!
-    load_s = _upsample_ctrl_f32(load_ctrl, n_samples)
-    pw_s = _upsample_ctrl_f32(pw_ctrl, n_samples)
-    air_chop = np.float32(0.56) + np.float32(1.05) * blade_chop_env
-    # Smooth idle floor keeps gentle duct air breath at idle without hissy rush
-    air_gate = np.clip((load_s - np.float32(0.02)) / np.float32(0.18), np.float32(0.28), np.float32(1.0))
-    air_env = (np.float32(0.09) + np.float32(0.91) * np.power(np.maximum(load_s, np.float32(0.0)), np.float32(0.88)) + np.float32(0.45) * pw_s) * air_gate * air_chop
-    blade_air *= (air_env * np.float32(0.24 + 0.42 * float(tun["wind_air"])))[:, None]
+    comb_sig = (out_comb[pad_l : pad_l + n_samples] / ola_norm) * np.float32(0.54)
+    del out_comb
 
-    # Apply chaotic vortex-ring flutter modulation to propwash layer
-    pw_layer[:, 0] *= flut_L
-    pw_layer[:, 1] *= flut_R
+    # --- Layer 2 & 3 (Optional Clean Accents: Silky High-Air + Gated Propwash) ---
+    need_air = air_knob > 0.005
+    need_pw = pw_knob > 0.005
+    if not need_air and not need_pw:
+        return comb_sig
 
-    return blade_air + pw_layer + wind_layer
+    side_mix = np.float32(0.14 + 0.24 * sw)
+    mid_mix = np.float32(math.sqrt(max(0.2, 1.0 - float(side_mix) ** 2)))
+    n_mid = rng.standard_normal(total_len, dtype=np.float32)
+    n_s1 = rng.standard_normal(total_len, dtype=np.float32)
+    n_s2 = rng.standard_normal(total_len, dtype=np.float32)
+    src_L = n_mid * mid_mix + n_s1 * side_mix
+    src_R = n_mid * mid_mix + n_s2 * side_mix
+
+    air_hpf = float(cfg["air_hpf_hz"])
+    H_air_edges = (
+        (1.0 / np.sqrt(1.0 + (air_hpf / np.maximum(freqs, 1.0)) ** 6))
+        * (1.0 / np.sqrt(1.0 + (freqs / 11800.0) ** 4))
+    ).astype(np.float32)
+    H_air_edges[0] = 0.0
+
+    pw_lo, pw_hi = cfg["pw_band_hz"]
+    p_lo, p_hi = cfg["punch_band_hz"]
+    H_pw = (
+        (1.0 / np.sqrt(1.0 + (pw_lo / np.maximum(freqs, 1.0)) ** 6))
+        * (1.0 / np.sqrt(1.0 + (freqs / pw_hi) ** 6))
+        * np.power(np.maximum(freqs, 80.0) / 800.0, -1.5 / 6.0206)
+    ).astype(np.float32)
+    H_punch = (
+        (1.0 / np.sqrt(1.0 + (p_lo / np.maximum(freqs, 1.0)) ** 6))
+        * (1.0 / np.sqrt(1.0 + (freqs / p_hi) ** 6))
+    ).astype(np.float32)
+    for h in (H_pw, H_punch):
+        h[0] = 0.0
+        nrm = float(np.sqrt(np.mean(h * h)))
+        if nrm > 1e-6:
+            h /= np.float32(nrm)
+
+    out_air = np.zeros((total_len, 2), dtype=np.float32) if need_air else None
+    out_pw = np.zeros((total_len, 2), dtype=np.float32) if need_pw else None
+
+    center_mul = np.float32(cfg["air_center_mul"])
+    pw_gain = np.float32(0.55 * pw_knob)
+    punch_gain = np.float32((0.12 + 0.18 * body_knob) * (0.35 + 0.65 * pw_knob))
+
+    for b0 in range(0, n_frames, batch_sz):
+        b1 = min(n_frames, b0 + batch_sz)
+        starts = (np.arange(b0, b1) * hop)[:, None]
+        idx_mat = starts + ar_nfft
+
+        bpf_b = np.maximum(f_bpf_avg[b0:b1], np.float32(140.0))[:, None]
+        pw_b = f_pw[b0:b1][:, None]
+        punch_b = f_punch[b0:b1][:, None]
+        air_b = f_air[b0:b1][:, None]
+
+        H_a = None
+        if need_air:
+            c_air1 = np.log2(np.clip(bpf_b * center_mul, np.float32(1200.0), np.float32(5400.0)))
+            c_air2 = np.log2(np.clip(bpf_b * np.float32(5.4), np.float32(2800.0), np.float32(9500.0)))
+            spd = np.power(np.maximum(air_b, np.float32(0.0)), np.float32(1.45))
+            g_a1 = (np.float32(0.24) + np.float32(1.15) * spd) * np.exp(
+                np.float32(-0.5) * ((log_f[None, :] - c_air1) / np.float32(0.62)) ** 2
+            )
+            g_a2 = (np.float32(0.10) + np.float32(0.52) * spd) * np.exp(
+                np.float32(-0.5) * ((log_f[None, :] - c_air2) / np.float32(0.68)) ** 2
+            )
+            H_a = np.float32(air_knob) * (g_a1 + g_a2) * H_air_edges[None, :]
+
+        H_pwp = None
+        if need_pw:
+            H_pwp = (pw_b * pw_gain) * H_pw[None, :] + (punch_b * punch_gain) * H_punch[None, :]
+
+        for ch, s_arr in enumerate((src_L, src_R)):
+            fr_s = np.fft.rfft(s_arr[idx_mat] * win[None, :], axis=1)
+            if H_a is not None:
+                rec_a = np.fft.irfft(fr_s * H_a, n=nfft, axis=1).astype(np.float32) * win[None, :]
+                oa = out_air[:, ch]
+                for ph in range(4):
+                    idxs = np.arange(ph, b1 - b0, 4)
+                    if len(idxs) == 0:
+                        continue
+                    st0 = (b0 + ph) * hop
+                    ed0 = st0 + len(idxs) * nfft
+                    oa[st0:ed0] += rec_a[idxs].reshape(-1)
+            if H_pwp is not None:
+                rec_p = np.fft.irfft(fr_s * H_pwp, n=nfft, axis=1).astype(np.float32) * win[None, :]
+                op = out_pw[:, ch]
+                for ph in range(4):
+                    idxs = np.arange(ph, b1 - b0, 4)
+                    if len(idxs) == 0:
+                        continue
+                    st0 = (b0 + ph) * hop
+                    ed0 = st0 + len(idxs) * nfft
+                    op[st0:ed0] += rec_p[idxs].reshape(-1)
+
+    blade_chop_avg = np.float32(0.25) * (motor_chop_list[0] + motor_chop_list[1] + motor_chop_list[2] + motor_chop_list[3])
+    res = comb_sig
+
+    if out_air is not None:
+        air_sig = out_air[pad_l : pad_l + n_samples] / ola_norm
+        load_s = _upsample_ctrl_f32(load_ctrl, n_samples)
+        air_env = (np.float32(0.03) + np.float32(0.97) * np.power(np.maximum(load_s, np.float32(0.0)), np.float32(1.30))) * (
+            np.float32(0.75) + np.float32(0.35) * blade_chop_avg
+        )
+        res = res + air_sig * (air_env * np.float32(0.30))[:, None]
+
+    if out_pw is not None:
+        pw_sig = out_pw[pad_l : pad_l + n_samples] / ola_norm
+        flut_L = np.clip(
+            0.30 + 1.15 * np.abs(_lowrate_bandlimited_noise_f32(rng, n_samples, sr, 26.0, 74.0, -1.0)),
+            0.08,
+            2.4,
+        ).astype(np.float32)
+        flut_R = np.clip(
+            0.30 + 1.15 * np.abs(_lowrate_bandlimited_noise_f32(rng, n_samples, sr, 24.0, 70.0, -1.0)),
+            0.08,
+            2.4,
+        ).astype(np.float32)
+        pw_chop = np.float32(0.65) + np.float32(0.60) * blade_chop_avg
+        pw_sig[:, 0] *= flut_L * pw_chop * np.float32(0.34)
+        pw_sig[:, 1] *= flut_R * pw_chop * np.float32(0.34)
+        res = res + pw_sig
+
+    return res
 
 
-def _build_body_eq_curve(
+def _build_body_deharsh_eq(
     freqs: np.ndarray,
     cfg: Dict,
-    prof: Dict,
     tuning: Dict[str, float],
     fingerprint: Optional[Dict] = None,
 ) -> np.ndarray:
@@ -876,25 +1160,30 @@ def _build_body_eq_curve(
     log_f = np.log2(np.maximum(freqs, 20.0))
     db = np.interp(log_f, np.log2(hz_pts), db_pts)
 
-    warm_delta = (tuning["body_warmth"] - 0.5) * 2.0
-    warm_bell = np.exp(-0.5 * ((log_f - math.log2(250.0)) / 0.85) ** 2)
-    harsh_dip = np.exp(-0.5 * ((log_f - math.log2(4600.0)) / 0.85) ** 2)
-    db = db + warm_delta * (3.2 * warm_bell - 2.2 * harsh_dip)
+    body_c = float(cfg.get("body_center_hz", 265.0))
+    body_delta = (float(tuning["body_thickness"]) - 0.38) * 1.65
+    body_bell = np.exp(-0.5 * ((log_f - math.log2(body_c)) / 0.80) ** 2)
+    sub_clean = np.exp(-0.5 * ((log_f - math.log2(125.0)) / 0.65) ** 2)
+    db = db + body_delta * (5.2 * body_bell + 1.8 * sub_clean)
 
-    hf_tilt = float(prof.get("hf_tilt_db", 0.0))
-    tilt_shape = np.clip((log_f - math.log2(1600.0)) / 2.2, 0.0, 1.4)
-    db = db + hf_tilt * tilt_shape
+    dh = float(tuning["deharsh"])
+    harsh_bell = np.exp(-0.5 * ((log_f - math.log2(3600.0)) / 0.85) ** 2)
+    presence_shelf = np.clip((log_f - math.log2(1650.0)) / 2.3, 0.0, 1.4)
+    db = db + (1.5 - 9.8 * dh) * harsh_bell + (1.4 - 4.4 * dh) * presence_shelf
 
     if fingerprint and fingerprint.get("freqs_hz") and fingerprint.get("gain_db"):
         fp_hz = np.asarray(fingerprint["freqs_hz"], dtype=np.float64)
         fp_db = np.asarray(fingerprint["gain_db"], dtype=np.float64)
-        fp_str = float(fingerprint.get("strength", 0.7))
+        fp_str = float(fingerprint.get("strength", 0.65))
         if len(fp_hz) >= 4 and len(fp_hz) == len(fp_db):
             fp_interp = np.interp(log_f, np.log2(np.maximum(fp_hz, 20.0)), fp_db)
             db = db + fp_str * np.clip(fp_interp, -12.0, 12.0)
 
-    hpf = 1.0 / np.sqrt(1.0 + (35.0 / np.maximum(freqs, 1e-6)) ** 6)
-    lpf = 1.0 / np.sqrt(1.0 + (freqs / 17500.0) ** 6)
+    lpf_hz = 14800.0 * ((6600.0 / 14800.0) ** dh)
+    hpf_hz = 95.0 - 47.0 * float(tuning["body_thickness"])
+
+    hpf = 1.0 / np.sqrt(1.0 + (hpf_hz / np.maximum(freqs, 1e-6)) ** 6)
+    lpf = 1.0 / np.sqrt(1.0 + (freqs / lpf_hz) ** 4)
     gain = np.power(10.0, db / 20.0) * hpf * lpf
     gain[0] = 0.0
     return gain
@@ -950,51 +1239,64 @@ def _apply_fractional_delay_f32(sig: np.ndarray, delay_samples: float) -> np.nda
 def _cinematic_master_chain_f32(
     stereo: np.ndarray,
     sr: int,
-    sat_drive: float,
+    breath_knob: float,
     target_rms_dbfs: float,
     loudness_db: float,
+    trim_lead_n: int = 0,
+    trim_len_n: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict]:
     env_hop = sr // 200  # 5 ms blocks
     n_blocks = max(1, len(stereo) // env_hop)
     trimmed0 = stereo[: n_blocks * env_hop].reshape(n_blocks, env_hop, 2)
     blk_rms0 = np.sqrt(np.mean(trimmed0 * trimmed0, axis=(1, 2), dtype=np.float64) + 1e-12)
-    active_rms = float(np.percentile(blk_rms0, 70))
-    if active_rms < 1e-9:
-        return np.zeros_like(stereo, dtype=np.float32), {
-            "rms_dbfs": -99.0,
-            "peak_dbfs": -99.0,
-            "crest_db": 0.0,
-            "stereo_corr": 1.0,
-        }
+    ref_rms = float(np.percentile(blk_rms0, 75))
+    if ref_rms < 1e-9:
+        out_z = np.zeros_like(stereo, dtype=np.float32)
+        if trim_len_n is not None:
+            out_z = out_z[trim_lead_n : trim_lead_n + trim_len_n]
+        return out_z, {"rms_dbfs": -99.0, "peak_dbfs": -99.0, "crest_db": 0.0, "stereo_corr": 1.0}
 
-    x = stereo * np.float32(0.20 / active_rms)
+    x = stereo * np.float32(0.18 / ref_rms)
 
-    # 1) Mild warm analog saturation
-    drive = max(0.8, float(sat_drive))
+    # 1) Subtle warm tape polish
+    drive = 1.18
     x = np.tanh(np.float32(drive) * x) / np.float32(math.tanh(drive))
 
-    # 2) Downward-only gentle compressor (preserves quiet idle contrast, tames full-throttle peaks)
+    # 2) Breath-aware gentle dynamics
     trimmed = x[: n_blocks * env_hop].reshape(n_blocks, env_hop, 2)
     blk_rms = np.sqrt(np.mean(trimmed * trimmed, axis=(1, 2), dtype=np.float64) + 1e-12)
-    env = _asymmetric_smooth(blk_rms, 200.0, 0.012, 0.150)
+    env = _asymmetric_smooth(blk_rms, 200.0, 0.012, 0.140)
 
-    thresh = 0.20
-    ratio = 2.5
+    ratio = 3.2 - 2.05 * breath_knob
+    thresh = 0.13 + 0.24 * breath_knob
     gain_blk = np.ones_like(env)
     above = env > thresh
     gain_blk[above] = np.power(env[above] / thresh, (1.0 / ratio) - 1.0)
-    gain_blk = np.clip(gain_blk, 0.30, 1.00)
+    if breath_knob < 0.35:
+        up_strength = (0.35 - breath_knob) / 0.35
+        below = (env < thresh) & (env > 0.015)
+        up_gain = np.power(thresh / np.maximum(env, 0.015), 0.32 * up_strength)
+        gain_blk[below] = np.minimum(up_gain[below], 1.85)
+    gain_blk = np.clip(gain_blk, 0.32, 1.85)
     gain_full = _upsample_ctrl_f32(gain_blk, len(x))
     x *= gain_full[:, None]
 
-    # 3) Target RMS calibration
-    desired_rms = 10.0 ** ((target_rms_dbfs + loudness_db) / 20.0)
-    post_rms = float(np.sqrt(np.mean(x * x, dtype=np.float64)))
-    x *= np.float32(desired_rms / max(post_rms, 1e-9))
+    # 3) Exact preview window trim
+    if trim_len_n is not None:
+        end_n = min(len(x), trim_lead_n + trim_len_n)
+        x = x[trim_lead_n:end_n].copy()
 
-    # 4) Transparent soft peak limiter ceiling at -1.5 dBFS
+    # 4) Active-flight RMS calibration
+    n_blk_f = max(1, len(x) // env_hop)
+    t_f = x[: n_blk_f * env_hop].reshape(n_blk_f, env_hop, 2)
+    b_rms_f = np.sqrt(np.mean(t_f * t_f, axis=(1, 2), dtype=np.float64) + 1e-12)
+    active_rms = float(np.percentile(b_rms_f, 72))
+    desired_rms = 10.0 ** ((target_rms_dbfs + loudness_db) / 20.0)
+    x *= np.float32(desired_rms / max(active_rms, 1e-9))
+
+    # 5) Transparent soft peak limiter at -1.5 dBFS
     ceiling = np.float32(10.0 ** (-1.5 / 20.0))
-    knee = np.float32(float(ceiling) * 0.76)
+    knee = np.float32(float(ceiling) * 0.78)
     abs_x = np.abs(x)
     over = abs_x > knee
     if np.any(over):
@@ -1003,8 +1305,8 @@ def _cinematic_master_chain_f32(
         x[over] = np.sign(x[over]) * shaped
     np.clip(x, -ceiling, ceiling, out=x)
 
-    # 5) 12 ms click-free edge fades
-    fade_n = min(int(0.012 * sr), len(x) // 4)
+    # 6) 15 ms click-free edge fades
+    fade_n = min(int(0.015 * sr), len(x) // 4)
     if fade_n > 1:
         ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_n)))).astype(np.float32)
         x[:fade_n] *= ramp[:, None]
@@ -1013,6 +1315,8 @@ def _cinematic_master_chain_f32(
     f_rms = float(np.sqrt(np.mean(x * x, dtype=np.float64)))
     f_peak = float(np.max(np.abs(x)))
     corr = float(np.corrcoef(x[:, 0].astype(np.float64), x[:, 1].astype(np.float64))[0, 1]) if len(x) > 100 else 1.0
+    if not math.isfinite(corr):
+        corr = 1.0
     metrics = {
         "rms_dbfs": round(20.0 * math.log10(max(f_rms, 1e-12)), 2),
         "peak_dbfs": round(20.0 * math.log10(max(f_peak, 1e-12)), 2),
@@ -1023,7 +1327,7 @@ def _cinematic_master_chain_f32(
 
 
 # ---------------------------------------------------------------------------
-# Core 6-Layer Synthesizer (Fast float32 + Chebyshev Harmonics)
+# Core v4.2 Synthesizer (Aero-Resonant Comb + Subtle Organic Blade Pulse)
 # ---------------------------------------------------------------------------
 
 def synthesize_telemetry_to_wav(
@@ -1052,195 +1356,189 @@ def synthesize_telemetry_to_wav(
     rng = np.random.default_rng(seed)
 
     blades = float(cfg["blades"])
-    rpm_idle = float(cfg["rpm_idle"])
-    rpm_max = float(cfg["rpm_max"])
+    pitch_scale = float(tun["pitch_scale"])
+    rpm_idle = float(cfg["rpm_idle"]) * pitch_scale
+    rpm_max = float(cfg["rpm_max"]) * pitch_scale
     rpm_curve = float(cfg["rpm_curve"])
     detune = cfg["detune"]
-    h_base = cfg["harm_base"]
-    h_boost = cfg["harm_load_boost"]
-    p_skew = float(cfg["pulse_skew"])
-    p_drive = float(cfg["pulse_drive"])
-    esc_mul = float(cfg["esc_freq_mul"])
-    esc_gain = float(tun["esc_whine"])
-    pw_knob = float(tun["propwash"])
+    pw_w = cfg["pulse_weights"]
+
+    crisp = float(tun["motor_crispness"])
+    pw_knob = float(tun["propwash_rip"])
+    breath = float(tun["dynamic_breath"])
     sw = float(tun["stereo_width"])
 
-    # -----------------------------------------------------------------------
-    # Layer 1: 4 Independent Motors — Chebyshev Aerodynamic Blade-Strut Pulses
-    # -----------------------------------------------------------------------
-    pan_amt = 0.14 + 0.34 * sw
-    motor_pans = [+pan_amt, +pan_amt * 0.85, -pan_amt, -pan_amt * 0.85]
+    # 4-motor natural near-field stereo layout (M1=RR, M2=FR, M3=RL, M4=FL)
+    # Wider physical L/R motor separation yields lush ~0.78-0.86 cinematic stereo correlation
+    pan_amt = 0.0 + 0.62 * sw
+    motor_pans = [+pan_amt, +pan_amt * 0.86, -pan_amt, -pan_amt * 0.86]
+    motor_pan_gains: List[Tuple[float, float]] = []
+    for p in motor_pans:
+        ang = (p + 1.0) * (math.pi * 0.25)
+        motor_pan_gains.append((math.cos(ang), math.sin(ang)))
 
-    tonal_L = np.zeros(n_samples, dtype=np.float32)
-    tonal_R = np.zeros(n_samples, dtype=np.float32)
-    esc_L = np.zeros(n_samples, dtype=np.float32)
-    esc_R = np.zeros(n_samples, dtype=np.float32)
-    blade_chop_env = np.zeros(n_samples, dtype=np.float32)
+    # Dynamic breathing shape (enhanced climb surge vs clean idle/cut contrast)
+    amp_floor = 0.23 - 0.195 * breath
+    amp_exp = 0.58 + 1.08 * breath
+    punch_amp_w = 0.08 + 0.38 * breath
 
-    bpf_ctrl_avg = np.zeros(len(tele.t_s), dtype=np.float64)
-    load_ctrl_avg = np.mean(tele.motor_norm, axis=1)
+    n_ctrl = len(tele.t_s)
+    motor_bpf_ctrl = np.zeros((n_ctrl, 4), dtype=np.float64)
+    motor_amp_ctrl = np.zeros((n_ctrl, 4), dtype=np.float64)
+    motor_chop_list: List[np.ndarray] = []
+
+    pulse_L = np.zeros(n_samples, dtype=np.float32)
+    pulse_R = np.zeros(n_samples, dtype=np.float32)
 
     two_pi_over_sr = 2.0 * math.pi / float(sr)
 
+    # -----------------------------------------------------------------------
+    # Layer 1B: Subtle Organic Blade-Pass Core + Per-Motor Phase/Chop Envelopes
+    # (Kept subordinate to Layer 1A Aero-Comb so it locks crispness without sounding like a sine organ!)
+    # -----------------------------------------------------------------------
     for m_idx in range(4):
         m_ctrl = np.clip(tele.motor_norm[:, m_idx], 0.0, 1.0)
         if tele.rpm_mech is not None:
-            rpm_c = np.maximum(rpm_idle * 0.65, tele.rpm_mech[:, m_idx])
+            rpm_c = np.maximum(rpm_idle * 0.65, tele.rpm_mech[:, m_idx] * pitch_scale)
         else:
             rpm_c = (rpm_idle + (rpm_max - rpm_idle) * np.power(m_ctrl, rpm_curve)) * tele.vbat_scale
         rpm_c = rpm_c * (1.0 + detune[m_idx])
-        bpf_ctrl_avg += (rpm_c * blades / 60.0) * 0.25
+        motor_bpf_ctrl[:, m_idx] = rpm_c * blades / 60.0
 
-        # Precompute expensive power curves at 250 Hz control rate before upsampling!
-        jitter_c = 0.0078 + 0.0056 * m_ctrl + 0.022 * tele.propwash * (0.35 + 0.85 * pw_knob)
-        am_depth_c = 0.11 + 0.22 * tele.propwash * pw_knob
-        amp_base_c = 0.095 + 0.905 * np.power(m_ctrl, 0.78) + 0.18 * tele.punch
-        load_nl_c = np.power(m_ctrl, 0.82) + 0.32 * tele.punch + 0.24 * tele.propwash
-        slap_gain_c = (0.16 + 0.40 * load_nl_c) * np.clip((m_ctrl - 0.02) / 0.14, 0.20, 1.0)
-        skew_c = p_skew * (0.50 + 0.70 * load_nl_c)
-        drive_c = p_drive * (0.65 + 0.55 * load_nl_c)
+        amp_base_c = amp_floor + (1.0 - amp_floor) * np.power(m_ctrl, amp_exp) + punch_amp_w * tele.punch
+        motor_amp_ctrl[:, m_idx] = amp_base_c
+
+        # Suppress pure tonal core deeply during idle so idle is 90% organic spinning-air comb (zero beep!)
+        flight_gate = np.clip((m_ctrl - 0.04) / 0.18, 0.0, 1.0)
+        core_env_c = amp_base_c * (0.08 + 0.92 * (flight_gate * flight_gate))
+        jitter_c = 0.0055 + 0.0040 * m_ctrl + 0.016 * tele.propwash * (0.25 + 0.75 * pw_knob)
+        am_depth_c = 0.14 + 0.12 * m_ctrl + 0.22 * tele.propwash * pw_knob
 
         shaft_hz_s = _upsample_ctrl_f32(rpm_c / 60.0, n_samples)
         jitter_s = _upsample_ctrl_f32(jitter_c, n_samples)
         am_depth_s = _upsample_ctrl_f32(am_depth_c, n_samples)
-        amp_base_s = _upsample_ctrl_f32(amp_base_c, n_samples)
-        load_nl_s = _upsample_ctrl_f32(load_nl_c, n_samples)
-        slap_gain_s = _upsample_ctrl_f32(slap_gain_c, n_samples)
-        skew_s = _upsample_ctrl_f32(skew_c, n_samples)
-        drive_s = _upsample_ctrl_f32(drive_c, n_samples)
+        core_env_s = _upsample_ctrl_f32(core_env_c, n_samples)
+        load_s = _upsample_ctrl_f32(m_ctrl, n_samples)
 
-        # Low-rate aerodynamic FM/AM organic turbulence
-        fm_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 9.0, 105.0, slope_db_per_oct=-1.8)
-        am_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 7.0, 80.0, slope_db_per_oct=-1.5)
-
+        # Organic turbulent phase & amplitude micro-wander broadens discrete lines naturally
+        fm_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 8.0, 95.0, slope_db_per_oct=-1.6)
+        am_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 6.0, 80.0, slope_db_per_oct=-1.6)
         inst_shaft = shaft_hz_s * (np.float32(1.0) + jitter_s * fm_turb)
 
-        # Accumulate phase in float64 for drift-free long-flight precision, wrap cleanly to float32
         phi0 = float(rng.uniform(0.0, 2.0 * math.pi))
         phase_shaft64 = phi0 + np.cumsum(inst_shaft.astype(np.float64) * two_pi_over_sr)
         phase_shaft = np.mod(phase_shaft64, 2.0 * math.pi).astype(np.float32)
         phase_bpf = np.mod(phase_shaft64 * blades, 2.0 * math.pi).astype(np.float32)
         del phase_shaft64
 
-        # Shaft 1x & 2x via single sin/cos pair
-        ss1 = np.sin(phase_shaft)
-        cs1 = np.cos(phase_shaft)
-        ss2 = np.float32(2.0) * ss1 * cs1
+        # Cyclostationary blade chop envelope fed into Layer 1A Aero-Resonant Comb
+        c_bpf = np.cos(phase_bpf)
+        chop_h = np.float32(0.5) + np.float32(0.5) * c_bpf
+        motor_chop_list.append((chop_h * chop_h).astype(np.float32))
 
-        # Phase-skewed aerodynamic blade pulse + Chebyshev 1x..6x harmonic recurrence!
-        warped = phase_bpf + skew_s * np.sin(phase_bpf)
-        s1 = np.sin(warped)
-        c1 = np.cos(warped)
-        s2 = np.float32(2.0) * s1 * c1
-        c2 = np.float32(2.0) * c1 * c1 - np.float32(1.0)
-        s3 = s2 * c1 + c2 * s1
-        c3 = c2 * c1 - s2 * s1
+        # Soft blade-pass harmonic pulse core (adds crisp bite & pitch definition)
+        s1 = np.sin(phase_bpf)
+        s2 = np.float32(2.0) * s1 * c_bpf
+        c2 = np.float32(2.0) * c_bpf * c_bpf - np.float32(1.0)
+        s3 = s2 * c_bpf + c2 * s1
+        c3 = c2 * c_bpf - s2 * s1
         s4 = np.float32(2.0) * s2 * c2
-        c4 = np.float32(2.0) * c2 * c2 - np.float32(1.0)
-        s5 = s4 * c1 + c4 * s1
-        s6 = np.float32(2.0) * s3 * c3
+        s5 = s4 * c_bpf + (np.float32(2.0) * c2 * c2 - np.float32(1.0)) * s1
 
-        blade_pulse = np.tanh(drive_s * s1)
-        pos_c = np.maximum(np.float32(0.0), c1)
-        pos_c2 = pos_c * pos_c
-        strut_slap = pos_c2 * pos_c2 - np.float32(0.1875)
-
+        hi_mul = np.float32(0.35 + 0.85 * crisp) * (np.float32(0.45) + np.float32(0.55) * load_s)
         sig = (
-            (np.float32(h_base[0]) + np.float32(h_boost[0]) * load_nl_s) * ss1
-            + (np.float32(h_base[1]) + np.float32(h_boost[1]) * load_nl_s) * ss2
-            + (np.float32(h_base[2]) + np.float32(h_boost[2]) * load_nl_s) * blade_pulse
-            + (np.float32(h_base[3]) + np.float32(h_boost[3]) * load_nl_s) * s2
-            + (np.float32(h_base[4]) + np.float32(h_boost[4]) * load_nl_s) * s3
-            + (np.float32(h_base[5]) + np.float32(h_boost[5]) * load_nl_s) * s4
-            + (np.float32(h_base[6]) + np.float32(h_boost[6]) * load_nl_s) * s5
-            + (np.float32(h_base[7]) + np.float32(h_boost[7]) * load_nl_s) * s6
-            + slap_gain_s * strut_slap
+            np.float32(pw_w[0]) * np.sin(phase_shaft)
+            + np.float32(pw_w[1]) * s1
+            + np.float32(pw_w[2]) * hi_mul * s2
+            + np.float32(pw_w[3]) * hi_mul * s3
+            + np.float32(pw_w[4]) * hi_mul * s4
+            + np.float32(pw_w[5]) * hi_mul * s5
         )
-        am_mod = np.clip(np.float32(1.0) + am_depth_s * am_turb, np.float32(0.45), np.float32(1.65))
-        sig *= amp_base_s * am_mod
-
-        # Blade chop envelope for Layer 2
-        chop_h = np.float32(0.5) + np.float32(0.5) * c1
-        blade_chop_env += np.float32(0.25) * (chop_h * chop_h)
+        am_mod = np.clip(np.float32(1.0) + am_depth_s * am_turb, np.float32(0.45), np.float32(1.60))
+        sig *= core_env_s * am_mod
 
         pan = motor_pans[m_idx]
-        ang = (pan + 1.0) * (math.pi * 0.25)
-        gL = np.float32(math.cos(ang))
-        gR = np.float32(math.sin(ang))
-        itd_samples = abs(pan) * 15.0
+        gL, gR = np.float32(motor_pan_gains[m_idx][0]), np.float32(motor_pan_gains[m_idx][1])
+        itd_samples = abs(pan) * 10.0
         if pan >= 0:
-            tonal_L += _apply_fractional_delay_f32(sig * gL, itd_samples)
-            tonal_R += sig * gR
+            pulse_L += _apply_fractional_delay_f32(sig * gL, itd_samples)
+            pulse_R += sig * gR
         else:
-            tonal_L += sig * gL
-            tonal_R += _apply_fractional_delay_f32(sig * gR, itd_samples)
+            pulse_L += sig * gL
+            pulse_R += _apply_fractional_delay_f32(sig * gR, itd_samples)
 
-        if esc_gain > 0.005:
-            esc_env_s = _upsample_ctrl_f32(0.08 + 0.92 * np.power(m_ctrl, 0.85), n_samples)
-            pe = phase_shaft * np.float32(esc_mul)
-            se1 = np.sin(pe)
-            se2 = np.float32(2.0) * se1 * np.cos(pe)
-            esc_sig = (np.float32(0.65) * se1 + np.float32(0.35) * se2) * esc_env_s
-            esc_L += esc_sig * gL
-            esc_R += esc_sig * gR
-
-    tonal = np.stack([tonal_L, tonal_R], axis=1) * np.float32(0.30)
-    esc_layer = np.stack([esc_L, esc_R], axis=1) * np.float32(0.030 * esc_gain)
+    # Balance between Aero-Resonant Comb (primary realistic spinning-air tone) and Pulse Core
+    # Kept intentionally subordinate so smooth cruise NEVER sounds like a pure-sine whistle/organ!
+    core_mix_gain = np.float32(0.015 + 0.072 * crisp)
+    pulse_core = np.stack([pulse_L, pulse_R], axis=1) * core_mix_gain
+    del pulse_L, pulse_R
 
     # -----------------------------------------------------------------------
-    # Layer 2 & 3: Unified OLA Blade-Tip Air + Dual-Band Propwash + Wind Rush
+    # Layer 1A (Aero-Resonant Comb Hero) + Layer 2 (Silky Air) + Layer 3 (Gated Propwash)
     # -----------------------------------------------------------------------
-    aero_mix = _ola_aerodynamic_layers_f32(
+    load_ctrl_avg = np.mean(tele.motor_norm, axis=1)
+    aero_comb_and_accents = _ola_aero_comb_and_accents_f32(
         rng,
         n_samples,
         sr,
-        bpf_ctrl_avg,
+        motor_bpf_ctrl,
+        motor_amp_ctrl,
+        motor_chop_list,
+        motor_pan_gains,
         load_ctrl_avg,
         tele.propwash,
         tele.punch,
         tele.airflow,
         cfg,
         tun,
-        blade_chop_env,
     )
 
-    mix = tonal + aero_mix + esc_layer
+    mix = aero_comb_and_accents + pulse_core
 
     # -----------------------------------------------------------------------
-    # Layer 4: Acoustic Duct/Frame Body Resonance H_body(f) (+ Fingerprint Hook)
+    # Layer 4: Acoustic Body Contour + Dedicated 2.2-6.5 kHz De-Harsh Sculptor
     # -----------------------------------------------------------------------
     mix = _block_fft_filter_f32(
         mix,
         sr,
-        lambda freqs: _build_body_eq_curve(freqs, cfg, prof, tun, fingerprint=fingerprint),
+        lambda freqs: _build_body_deharsh_eq(freqs, cfg, tun, fingerprint=fingerprint),
     )
 
     # -----------------------------------------------------------------------
-    # Layer 5: Natural Near-Field Stereo Shift + Airframe Micro-Reflections
+    # Layer 5: Healthy Near-Field Stereo Field + Subtle Attitude Motion Pan
     # -----------------------------------------------------------------------
-    shift_c = np.clip((tele.gyro_dps[:, 0] * 0.7 + tele.gyro_dps[:, 2] * 0.3) / 620.0, -0.22, 0.22) * sw
+    shift_c = np.clip((tele.gyro_dps[:, 0] * 0.72 + tele.gyro_dps[:, 2] * 0.28) / 620.0, -0.24, 0.24) * sw
     shift_s = _upsample_ctrl_f32(shift_c, n_samples)
     mid = np.float32(0.5) * (mix[:, 0] + mix[:, 1])
-    side = np.float32(0.5) * (mix[:, 0] - mix[:, 1]) * np.float32(0.35 + 0.85 * sw)
-    stereo_L = mid * (np.float32(1.0) - np.float32(0.35) * shift_s) + side
-    stereo_R = mid * (np.float32(1.0) + np.float32(0.35) * shift_s) - side
+    side = np.float32(0.5) * (mix[:, 0] - mix[:, 1]) * np.float32(sw * 1.45)
+    stereo_L = mid * (np.float32(1.0) - np.float32(0.36) * shift_s) + side
+    stereo_R = mid * (np.float32(1.0) + np.float32(0.36) * shift_s) - side
 
-    refl_L = np.float32(0.09) * _apply_fractional_delay_f32(stereo_R, 0.0018 * sr) + np.float32(0.045) * _apply_fractional_delay_f32(stereo_L, 0.0034 * sr)
-    refl_R = np.float32(0.09) * _apply_fractional_delay_f32(stereo_L, 0.0021 * sr) + np.float32(0.045) * _apply_fractional_delay_f32(stereo_R, 0.0037 * sr)
-    stereo = np.stack([stereo_L + refl_L, stereo_R + refl_R], axis=1)
+    if sw > 0.02:
+        r_g = np.float32(0.065 * sw)
+        refl_L = r_g * _apply_fractional_delay_f32(stereo_R, 0.0014 * sr)
+        refl_R = r_g * _apply_fractional_delay_f32(stereo_L, 0.0018 * sr)
+        stereo = np.stack([stereo_L + refl_L, stereo_R + refl_R], axis=1)
+    else:
+        stereo = np.stack([stereo_L, stereo_R], axis=1)
 
     # -----------------------------------------------------------------------
-    # Layer 6: Cinematic Mastering Chain
+    # Layer 6: Throttle-Breathing Master Chain + Exact Window Trim
     # -----------------------------------------------------------------------
+    trim_lead_n = int(round(tele.trim_lead_s * sr)) if tele.trim_lead_s > 0 else 0
+    trim_len_n = int(round(tele.trim_dur_s * sr)) if tele.trim_dur_s is not None else None
     mastered, metrics = _cinematic_master_chain_f32(
         stereo,
         sr,
-        sat_drive=float(prof["sat_drive"]),
+        breath_knob=breath,
         target_rms_dbfs=float(prof["target_rms_dbfs"]),
         loudness_db=float(tun["loudness_db"]),
+        trim_lead_n=trim_lead_n,
+        trim_len_n=trim_len_n,
     )
 
-    # Write lossless 48 kHz / 16-bit Stereo PCM WAV (with tiny TPDF dither)
+    out_dur_s = len(mastered) / float(sr)
+
     dither = (
         rng.uniform(-0.5, 0.5, size=mastered.shape).astype(np.float32)
         + rng.uniform(-0.5, 0.5, size=mastered.shape).astype(np.float32)
@@ -1266,14 +1564,14 @@ def synthesize_telemetry_to_wav(
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
     fusion_tag = " + O4 2000Hz 陀螺仪融合" if tele.o4_fused else ""
     emit(
-        f"本地物理引擎合成完成 [{cfg['short']} · {prof['label']}{fusion_tag}] "
-        f"48kHz 立体声 {tele.duration_s:.2f}s | RMS {metrics['rms_dbfs']} dBFS | 峰值 {metrics['peak_dbfs']} dBFS | 耗时 {elapsed_ms/1000:.2f}s"
+        f"本地物理引擎 v4 合成完成 [{cfg['short']} · {prof['label']}{fusion_tag}] "
+        f"48kHz 立体声 {out_dur_s:.2f}s | RMS {metrics['rms_dbfs']} dBFS | 峰值 {metrics['peak_dbfs']} dBFS | 耗时 {elapsed_ms/1000:.2f}s"
     )
     return {
         "wav_path": out_wav_path,
         "sample_rate": sr,
         "channels": CHANNELS,
-        "duration_s": round(tele.duration_s, 3),
+        "duration_s": round(out_dur_s, 3),
         "render_ms": elapsed_ms,
         "preset": preset,
         "style": style,
@@ -1291,13 +1589,21 @@ def synthesize_from_bbl(
     fingerprint: Optional[Dict] = None,
     bbl_data: Optional[BBLData] = None,
     max_duration_s: Optional[float] = None,
+    start_s: Optional[float] = None,
+    clip_duration_s: Optional[float] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
     if bbl_data is None:
         if log_cb:
             log_cb(f"正在原生解码黑匣子 {os.path.basename(bbl_path)}...")
         bbl_data = parse_bbl(bbl_path)
-    tele = telemetry_from_bbl(bbl_data, preset=preset, max_duration_s=max_duration_s)
+    tele = telemetry_from_bbl(
+        bbl_data,
+        preset=preset,
+        max_duration_s=max_duration_s,
+        start_s=start_s,
+        clip_duration_s=clip_duration_s,
+    )
     return synthesize_telemetry_to_wav(
         tele,
         out_wav_path,
@@ -1318,12 +1624,23 @@ def synthesize_from_flylog(
     fingerprint: Optional[Dict] = None,
     o4_fusion: Optional[Dict] = None,
     max_duration_s: Optional[float] = None,
+    start_s: Optional[float] = None,
+    clip_duration_s: Optional[float] = None,
+    parsed_log: Optional[Dict] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
     if log_cb:
         tag = "（启用 O4 2000Hz 陀螺仪跨源融合）" if o4_fusion else ""
         log_cb(f"正在解析遥控器日志 {os.path.basename(log_path)}{tag}...")
-    tele = telemetry_from_flylog(log_path, preset=preset, o4_fusion=o4_fusion, max_duration_s=max_duration_s)
+    tele = telemetry_from_flylog(
+        log_path,
+        preset=preset,
+        o4_fusion=o4_fusion,
+        max_duration_s=max_duration_s,
+        start_s=start_s,
+        clip_duration_s=clip_duration_s,
+        parsed_log=parsed_log,
+    )
     return synthesize_telemetry_to_wav(
         tele,
         out_wav_path,
