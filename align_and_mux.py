@@ -459,45 +459,177 @@ def _smooth3(arr: np.ndarray, w: int) -> np.ndarray:
     return np.stack([np.convolve(arr[:, c], k, mode="same") for c in range(3)], axis=1)
 
 
-def _fft_xcorr(a: np.ndarray, b: np.ndarray, fs: float, max_lag_s: float) -> Tuple[float, float, float]:
+def _valid_log_intervals(
+    log_dur_s: float,
+    gap_intervals: Optional[Sequence[Tuple[float, float]]],
+) -> List[Tuple[float, float]]:
+    dur = max(0.0, float(log_dur_s))
+    if dur <= 0.0:
+        return []
+    if not gap_intervals:
+        return [(0.0, dur)]
+    clamped = sorted(
+        (max(0.0, float(gs)), min(dur, float(ge)))
+        for gs, ge in gap_intervals
+        if float(ge) - float(gs) > 0.15
+    )
+    merged: List[Tuple[float, float]] = []
+    for gs, ge in clamped:
+        if ge <= gs:
+            continue
+        if merged and gs <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], ge))
+        else:
+            merged.append((gs, ge))
+    valid: List[Tuple[float, float]] = []
+    cur = 0.0
+    for gs, ge in merged:
+        if gs > cur:
+            valid.append((cur, gs))
+        cur = max(cur, ge)
+    if cur < dur:
+        valid.append((cur, dur))
+    return valid
+
+
+def _compute_valid_coverage_s(
+    offset_s: float,
+    target_dur_s: float,
+    log_dur_s: float,
+    gap_intervals: Optional[Sequence[Tuple[float, float]]] = None,
+) -> float:
+    w0 = float(offset_s)
+    w1 = float(offset_s) + max(0.0, float(target_dur_s))
+    total = 0.0
+    for a, b in _valid_log_intervals(log_dur_s, gap_intervals):
+        lo = max(w0, a)
+        hi = min(w1, b)
+        if hi > lo:
+            total += hi - lo
+    return total
+
+
+def _fft_xcorr(
+    a: np.ndarray,
+    b: np.ndarray,
+    fs: float,
+    max_lag_s: float,
+    mask_b: Optional[np.ndarray] = None,
+) -> Tuple[float, float, float]:
     """
     Generalized multi-channel (1D or ND) FFT cross-correlation.
     Finds tau such that b(t + tau) best aligns with a(t).
+    When mask_b is provided (1=valid, 0=pause gap), computes exact masked zero-mean
+    normalized cross-correlation so pause gaps never distort lag or correlation.
     Returns (tau_s, correlation_r, effective_max_search_s).
     """
     a2 = a[:, None] if a.ndim == 1 else a
     b2 = b[:, None] if b.ndim == 1 else b
-    a0 = a2 - a2.mean(axis=0, keepdims=True)
-    b0 = b2 - b2.mean(axis=0, keepdims=True)
-    n = 1 << int(math.ceil(math.log2(len(a0) + len(b0))))
-    cc = np.zeros(n, dtype=np.float64)
-    for c in range(a0.shape[1]):
-        cc += np.fft.irfft(np.conj(np.fft.rfft(a0[:, c], n)) * np.fft.rfft(b0[:, c], n), n)
-    max_k = min(int(round(max_lag_s * fs)), max(len(a0), len(b0)) - 10)
+    Na, C = a2.shape
+    Nb = b2.shape[0]
+    max_k = min(int(round(max_lag_s * fs)), max(Na, Nb) - 10)
     max_k = max(1, max_k)
     lags = np.arange(-max_k, max_k + 1)
-    vals = cc[lags % n]
+
+    use_mask = mask_b is not None and bool(np.any(np.asarray(mask_b) <= 0.5))
+    if not use_mask:
+        a0 = a2 - a2.mean(axis=0, keepdims=True)
+        b0 = b2 - b2.mean(axis=0, keepdims=True)
+        n = 1 << int(math.ceil(math.log2(Na + Nb)))
+        cc = np.zeros(n, dtype=np.float64)
+        for c in range(C):
+            cc += np.fft.irfft(np.conj(np.fft.rfft(a0[:, c], n)) * np.fft.rfft(b0[:, c], n), n)
+        vals = cc[lags % n]
+        bi = int(np.argmax(vals))
+        bk = int(lags[bi])
+        sub = 0.0
+        if 0 < bi < len(vals) - 1:
+            y0, y1, y2 = vals[bi - 1], vals[bi], vals[bi + 1]
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > 1e-12:
+                sub = 0.5 * (y0 - y2) / denom
+        tau = (bk + sub) / fs
+        if bk >= 0:
+            L = min(Na, Nb - bk)
+            seg_a = a0[:L]
+            seg_b = b0[bk : bk + L]
+        else:
+            kk = -bk
+            L = min(Na - kk, Nb)
+            seg_a = a0[kk : kk + L]
+            seg_b = b0[:L]
+        if L > 10:
+            sa = seg_a - seg_a.mean(axis=0, keepdims=True)
+            sb = seg_b - seg_b.mean(axis=0, keepdims=True)
+            na = float(np.linalg.norm(sa))
+            nb = float(np.linalg.norm(sb))
+            r = float(np.sum(sa * sb) / (na * nb)) if (na > 0 and nb > 0) else 0.0
+        else:
+            r = 0.0
+        return float(tau), float(r), float(max_k / fs)
+
+    # Masked normalized FFT cross-correlation excluding recording pause gaps in b
+    m = (np.asarray(mask_b, dtype=np.float64) > 0.5).astype(np.float64)
+    valid_b_total = float(np.sum(m))
+    if valid_b_total < max(20.0, 0.5 * fs):
+        return 0.0, 0.0, float(max_k / fs)
+
+    n = 1 << int(math.ceil(math.log2(Na + Nb)))
+    idx_mod = lags % n
+    ones_a = np.ones(Na, dtype=np.float64)
+    F_ones_a = np.conj(np.fft.rfft(ones_a, n))
+    F_m = np.fft.rfft(m, n)
+    n_eff = np.fft.irfft(F_ones_a * F_m, n)[idx_mod]
+    min_ov = max(2.0 * fs, 0.30 * min(float(Na), valid_b_total))
+    safe_n = np.maximum(n_eff, 1.0)
+
+    num = np.zeros(len(lags), dtype=np.float64)
+    var_a = np.zeros(len(lags), dtype=np.float64)
+    var_b = np.zeros(len(lags), dtype=np.float64)
+    for c in range(C):
+        ac = a2[:, c]
+        bc = b2[:, c] * m
+        F_ac = np.conj(np.fft.rfft(ac, n))
+        F_ac2 = np.conj(np.fft.rfft(ac * ac, n))
+        F_bc = np.fft.rfft(bc, n)
+        F_bc2 = np.fft.rfft(bc * bc, n)
+        sab = np.fft.irfft(F_ac * F_bc, n)[idx_mod]
+        sa = np.fft.irfft(F_ac * F_m, n)[idx_mod]
+        sb = np.fft.irfft(F_ones_a * F_bc, n)[idx_mod]
+        sa2 = np.fft.irfft(F_ac2 * F_m, n)[idx_mod]
+        sb2 = np.fft.irfft(F_ones_a * F_bc2, n)[idx_mod]
+        num += sab - (sa * sb) / safe_n
+        var_a += np.maximum(0.0, sa2 - (sa * sa) / safe_n)
+        var_b += np.maximum(0.0, sb2 - (sb * sb) / safe_n)
+
+    ok_lag = (n_eff >= min_ov) & (var_a > 1e-9) & (var_b > 1e-9)
+    vals = np.where(ok_lag, num / np.sqrt(np.maximum(var_a * var_b, 1e-18)), -2.0)
+    if not np.any(ok_lag):
+        return 0.0, 0.0, float(max_k / fs)
     bi = int(np.argmax(vals))
     bk = int(lags[bi])
     sub = 0.0
-    if 0 < bi < len(vals) - 1:
+    if 0 < bi < len(vals) - 1 and ok_lag[bi - 1] and ok_lag[bi + 1]:
         y0, y1, y2 = vals[bi - 1], vals[bi], vals[bi + 1]
         denom = y0 - 2.0 * y1 + y2
         if abs(denom) > 1e-12:
             sub = 0.5 * (y0 - y2) / denom
     tau = (bk + sub) / fs
+
     if bk >= 0:
-        L = min(len(a0), len(b0) - bk)
-        seg_a = a0[:L]
-        seg_b = b0[bk : bk + L]
+        L = min(Na, Nb - bk)
+        seg_a = a2[:L]
+        seg_b = b2[bk : bk + L]
+        seg_m = m[bk : bk + L] > 0.5
     else:
         kk = -bk
-        L = min(len(a0) - kk, len(b0))
-        seg_a = a0[kk : kk + L]
-        seg_b = b0[:L]
-    if L > 10:
-        sa = seg_a - seg_a.mean(axis=0, keepdims=True)
-        sb = seg_b - seg_b.mean(axis=0, keepdims=True)
+        L = min(Na - kk, Nb)
+        seg_a = a2[kk : kk + L]
+        seg_b = b2[:L]
+        seg_m = m[:L] > 0.5
+    if int(np.sum(seg_m)) > 10:
+        sa = seg_a[seg_m] - seg_a[seg_m].mean(axis=0, keepdims=True)
+        sb = seg_b[seg_m] - seg_b[seg_m].mean(axis=0, keepdims=True)
         na = float(np.linalg.norm(sa))
         nb = float(np.linalg.norm(sb))
         r = float(np.sum(sa * sb) / (na * nb)) if (na > 0 and nb > 0) else 0.0
@@ -544,14 +676,20 @@ def align_bbl_to_o4(
     grid_bbl = np.arange(0.0, t_bbl[-1], dt)
     wo = _smooth3(resample_antialiased(t_o4, w_o4, grid_o4, fs, cutoff_hz=210.0), 9)
     wb = _smooth3(np.stack([np.interp(grid_bbl, t_bbl, g_bbl[:, c]) for c in range(3)], axis=1), 9)
-    gap_intervals = getattr(bbl_data, "gap_intervals", None) or []
+    gap_intervals = list(getattr(bbl_data, "gap_intervals", None) or [])
+    valid_b = np.ones(len(grid_bbl), dtype=bool)
     if gap_intervals:
         for gs, ge in gap_intervals:
-            wb[(grid_bbl > gs) & (grid_bbl < ge)] = 0.0
+            if float(ge) - float(gs) > 0.15:
+                valid_b[(grid_bbl > float(gs)) & (grid_bbl < float(ge))] = False
+        wb[~valid_b] = 0.0
+    mask_b = valid_b.astype(np.float64) if gap_intervals else None
 
     max_search = _compute_max_search_s(float(t_o4[-1]), float(t_bbl[-1]))
     # Stage 1: rotation-invariant magnitude correlation for coarse offset
-    tau_coarse, _, eff_max_1 = _fft_xcorr(np.linalg.norm(wo, axis=1), np.linalg.norm(wb, axis=1), fs, max_search)
+    tau_coarse, _, eff_max_1 = _fft_xcorr(
+        np.linalg.norm(wo, axis=1), np.linalg.norm(wb, axis=1), fs, max_search, mask_b=mask_b
+    )
     k0 = int(round(tau_coarse * fs))
 
     # Stage 2: SVD Procrustes rotation fit (supports arbitrary camera/FC mounting angles)
@@ -559,13 +697,18 @@ def align_bbl_to_o4(
         L = min(len(wo), len(wb) - k0)
         A = wb[k0 : k0 + L]
         B = wo[:L]
+        mv = valid_b[k0 : k0 + L]
     else:
         kk = -k0
         L = min(len(wo) - kk, len(wb))
         A = wb[:L]
         B = wo[kk : kk + L]
-    if L < 50:
-        raise RuntimeError("黑匣子与视频重叠时长过短，无法完成 3D 姿态匹配，疑似配对错误")
+        mv = valid_b[:L]
+    if gap_intervals:
+        A = A[mv]
+        B = B[mv]
+    if len(A) < 50:
+        raise RuntimeError("黑匣子与视频有效重叠时长过短，无法完成 3D 姿态匹配，疑似配对错误")
     A0 = A - A.mean(axis=0)
     B0 = B - B.mean(axis=0)
     U, _, Vt = np.linalg.svd(A0.T @ B0)
@@ -573,7 +716,7 @@ def align_bbl_to_o4(
     wb_rot = wb @ R
 
     # Stage 3: 3D vector FFT cross-correlation
-    tau_3d, r_3d, eff_max_3 = _fft_xcorr(wo, wb_rot, fs, max_search)
+    tau_3d, r_3d, eff_max_3 = _fft_xcorr(wo, wb_rot, fs, max_search, mask_b=mask_b)
     eff_max = min(eff_max_1, eff_max_3)
 
     # Quality gate (P0-1): reject low correlation, boundary peak, or coarse/3D divergence
@@ -601,6 +744,8 @@ def align_bbl_to_o4(
                 b0i = max(0, int((t0 + tau_3d) * fs) - pad)
                 b1i = min(len(wb_rot), int((t0 + tau_3d + win_s) * fs) + pad)
                 if b1i - b0i <= i1 - i0 + 4:
+                    continue
+                if gap_intervals and float(np.mean(valid_b[b0i:b1i])) < 0.95:
                     continue
                 sa = wo[i0:i1] - wo[i0:i1].mean(axis=0)
                 sb = wb_rot[b0i:b1i] - wb_rot[b0i:b1i].mean(axis=0)
@@ -650,9 +795,17 @@ def align_bbl_to_o4(
     else:
         tau_final = float(tau_3d)
 
+    valid_cov_s = _compute_valid_coverage_s(tau_final, o4_total_dur, float(t_bbl[-1]), gap_intervals)
+    valid_cov_ratio = valid_cov_s / max(float(o4_total_dur), 1e-6)
+    if valid_cov_ratio < 0.50:
+        raise RuntimeError(
+            f"有效飞行日志覆盖不足：扣除停录缺口后黑匣子仅覆盖视频时长的 {valid_cov_ratio * 100:.1f}%（低于 50% 门槛），"
+            f"疑似中途长时间暂停录制或日志配对错误"
+        )
+
     drift_txt = f"{drift_ppm:+.1f} ppm | 最大残差 {max_res_ms:.2f} ms" if drift_ppm is not None else "数据不足"
     emit(
-        f"双陀螺仪 3D 对齐完成: 偏移 {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | 漂移 {drift_txt}（有效窗口 {len(win_pts)}/5）"
+        f"双陀螺仪 3D 对齐完成: 偏移 {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | 有效覆盖 {valid_cov_ratio*100:.1f}% | 漂移 {drift_txt}（有效窗口 {len(win_pts)}/5）"
     )
     return {
         "method": "bbl_3d_gyro",
@@ -662,6 +815,8 @@ def align_bbl_to_o4(
         "drift_ppm": round(drift_ppm, 2) if drift_ppm is not None else None,
         "max_residual_ms": round(max_res_ms, 2) if max_res_ms is not None else None,
         "valid_window_count": len(win_pts),
+        "valid_coverage": round(valid_cov_ratio, 4),
+        "gap_intervals": gap_intervals,
         "o4_duration_s": round(float(o4_total_dur), 3),
         "log_duration_s": round(float(t_bbl[-1]), 3),
     }
@@ -690,7 +845,10 @@ def align_flylog_to_o4(
     mp4_paths = _normalize_mp4_paths(mp4_path)
     t_o4, w_o4, o4_total_dur = _load_o4_omega_sequence(mp4_paths, cache_dir, emit)
 
-    t_log, cols = parse_flylog(log_path)
+    parsed_log = parse_flylog_ext(log_path)
+    t_log = parsed_log["t_s"]
+    cols = parsed_log["sticks"]
+    gap_intervals = list(parsed_log.get("gap_intervals") or [])
     # Reorder & sign-normalize EdgeTX [yaw(+R), pitch(+F), roll(+R)] into unified Betaflight body frame:
     # [Roll (+right), Pitch (+nose-down), Yaw (+left/CCW)]
     sticks_body = np.stack([cols[:, 3], cols[:, 2], -cols[:, 1]], axis=1)
@@ -704,28 +862,45 @@ def align_flylog_to_o4(
         np.stack([np.interp(grid_log, t_log, sticks_body[:, c]) for c in range(3)], axis=1),
         5,
     )
+    valid_l = np.ones(len(grid_log), dtype=bool)
+    if gap_intervals:
+        for gs, ge in gap_intervals:
+            if float(ge) - float(gs) > 0.15:
+                valid_l[(grid_log > float(gs)) & (grid_log < float(ge))] = False
+        ws[~valid_l] = 0.0
+    mask_l = valid_l.astype(np.float64) if gap_intervals else None
 
     max_search = _compute_max_search_s(float(t_o4[-1]), float(t_log[-1]))
-    tau_coarse, _, eff_max_1 = _fft_xcorr(np.linalg.norm(wo, axis=1), np.linalg.norm(ws, axis=1), fs, max_search)
+    tau_coarse, _, eff_max_1 = _fft_xcorr(
+        np.linalg.norm(wo, axis=1), np.linalg.norm(ws, axis=1), fs, max_search, mask_b=mask_l
+    )
     k0 = int(round(tau_coarse * fs))
 
     if k0 >= 0:
         L = min(len(wo), len(ws) - k0)
         A = ws[k0 : k0 + L]
         B = wo[:L]
+        mv = valid_l[k0 : k0 + L]
     else:
         kk = -k0
         L = min(len(wo) - kk, len(ws))
         A = ws[:L]
         B = wo[kk : kk + L]
-    if L < 30:
-        raise RuntimeError("遥控器日志与视频重叠时长过短，无法完成摇杆-陀螺仪匹配，疑似配对错误")
+        mv = valid_l[:L]
+    if gap_intervals:
+        A = A[mv]
+        B = B[mv]
+    if len(A) < 30:
+        raise RuntimeError("遥控器日志与视频有效重叠时长过短，无法完成摇杆-陀螺仪匹配，疑似配对错误")
     A0 = A - A.mean(axis=0)
     B0 = B - B.mean(axis=0)
     M, _, _, _ = np.linalg.lstsq(A0, B0, rcond=None)
-    ws_pred = (ws - ws.mean(axis=0)) @ M
+    ws_mean = ws[valid_l].mean(axis=0) if gap_intervals and np.any(valid_l) else ws.mean(axis=0)
+    ws_pred = (ws - ws_mean) @ M
+    if gap_intervals:
+        ws_pred[~valid_l] = 0.0
 
-    tau_raw, r_3d, eff_max_3 = _fft_xcorr(wo, ws_pred, fs, max_search)
+    tau_raw, r_3d, eff_max_3 = _fft_xcorr(wo, ws_pred, fs, max_search, mask_b=mask_l)
     eff_max = min(eff_max_1, eff_max_3)
 
     # Quality gate (P0-1)
@@ -739,21 +914,34 @@ def align_flylog_to_o4(
     # Stick leads clean anti-aliased body angular velocity by ~11-12ms (ELRS + RC smoothing + inertia)
     tau_final = float(tau_raw + response_comp_ms / 1000.0)
 
+    valid_cov_s = _compute_valid_coverage_s(tau_final, o4_total_dur, float(t_log[-1]), gap_intervals)
+    valid_cov_ratio = valid_cov_s / max(float(o4_total_dur), 1e-6)
+    if valid_cov_ratio < 0.50:
+        raise RuntimeError(
+            f"有效飞行日志覆盖不足：扣除停录缺口后遥控器日志仅覆盖视频时长的 {valid_cov_ratio * 100:.1f}%（低于 50% 门槛），"
+            f"疑似中途暂停记录或日志配对错误"
+        )
+
     # Fit proper orthogonal O4 -> Betaflight body rotation matrix on the accurately aligned overlap
     k_rot = int(round(tau_raw * fs))
     if k_rot >= 0:
         Lr = min(len(wo), len(ws) - k_rot)
         st_ov = ws[k_rot : k_rot + Lr]
         o4_ov = wo[:Lr]
+        mv_rot = valid_l[k_rot : k_rot + Lr]
     else:
         kkr = -k_rot
         Lr = min(len(wo) - kkr, len(ws))
         st_ov = ws[:Lr]
         o4_ov = wo[kkr : kkr + Lr]
+        mv_rot = valid_l[:Lr]
+    if gap_intervals:
+        st_ov = st_ov[mv_rot]
+        o4_ov = o4_ov[mv_rot]
     R_o4_to_body, rot_conf = fit_o4_to_body_rotation(o4_ov, st_ov, normalize_axes=True)
 
     emit(
-        f"摇杆-陀螺仪 3D 对齐完成: 原始 {tau_raw*1000:+.1f} ms + 响应补偿 {response_comp_ms:+.0f} ms = {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | O4坐标系校正置信度 {rot_conf*100:.0f}%"
+        f"摇杆-陀螺仪 3D 对齐完成: 原始 {tau_raw*1000:+.1f} ms + 响应补偿 {response_comp_ms:+.0f} ms = {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | 有效覆盖 {valid_cov_ratio*100:.1f}% | O4坐标系校正置信度 {rot_conf*100:.0f}%"
     )
     res = {
         "method": "flylog_3d_stick",
@@ -765,6 +953,8 @@ def align_flylog_to_o4(
         "rot_confidence": round(rot_conf, 3),
         "drift_ppm": None,
         "max_residual_ms": None,
+        "valid_coverage": round(valid_cov_ratio, 4),
+        "gap_intervals": gap_intervals,
         "o4_duration_s": round(float(o4_total_dur), 3),
         "log_duration_s": round(float(t_log[-1]), 3),
     }
@@ -822,6 +1012,7 @@ def slice_and_encode_alac(
     target_duration_s: float,
     tmp_dir: str,
     min_coverage_ratio: float = 0.5,
+    gap_intervals: Optional[Sequence[Tuple[float, float]]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     """
@@ -868,11 +1059,15 @@ def slice_and_encode_alac(
                 seg[-fade_n:] = np.round(seg[-fade_n:].astype(np.float64) * ramp_out).astype(np.int16)
             out[lead_pad : lead_pad + avail] = seg
 
-    coverage = covered_frames / float(target_frames)
+    if gap_intervals:
+        valid_s = _compute_valid_coverage_s(offset_s, target_duration_s, len(pcm) / float(sr), gap_intervals)
+        coverage = valid_s / max(float(target_duration_s), 1e-6)
+    else:
+        coverage = covered_frames / float(target_frames)
     if coverage < min_coverage_ratio:
         raise RuntimeError(
-            f"对齐后有效音频仅覆盖视频时长的 {coverage * 100:.1f}%（低于 {min_coverage_ratio * 100:.0f}% 门槛），"
-            f"疑似音频时长不足、偏移过大（{offset_s*1000:+.0f}ms）或日志配对错误"
+            f"有效飞行日志覆盖不足：对齐后有效音频仅覆盖视频时长的 {coverage * 100:.1f}%（低于 {min_coverage_ratio * 100:.0f}% 门槛），"
+            f"疑似音频时长不足、停录缺口过长、偏移过大（{offset_s*1000:+.0f}ms）或日志配对错误"
         )
 
     aligned_wav = os.path.join(tmp_dir, "aligned_pcm16.wav")
@@ -1852,6 +2047,7 @@ def mux_aligned_audio(
     progress_cb: Optional[Callable[[float], None]] = None,
     min_coverage_ratio: float = 0.5,
     keep_versions: bool = False,
+    gap_intervals: Optional[Sequence[Tuple[float, float]]] = None,
 ) -> Dict:
     """High-level helper: slice audio at offset_s, encode lossless ALAC, and box-merge/inject into 1 or more DJI MP4s."""
     def emit(msg: str):
@@ -1871,6 +2067,7 @@ def mux_aligned_audio(
             target_dur,
             tmp_dir,
             min_coverage_ratio=min_coverage_ratio,
+            gap_intervals=gap_intervals,
             log_cb=log_cb,
         )
         if len(mp4_paths) > 1:

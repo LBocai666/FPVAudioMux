@@ -269,6 +269,196 @@ class TestDSPAndSignalAccuracy(unittest.TestCase):
             fp = synth.extract_acoustic_fingerprint(w_idle, w_idle)
             self.assertLess(max(abs(v) for v in fp["gain_db"]), 1e-6)
 
+    def test_pause_gap_silence_auto_preview_and_coverage(self):
+        # 1) Auto-preview must avoid a 25s pause gap when clean 20s flight windows exist
+        t1 = np.arange(0.0, 25.0, 0.05)
+        t2 = np.arange(50.0, 75.0, 0.05)
+        t_all = np.concatenate([t1, t2])
+        thr_all = 0.45 + 0.15 * np.sin(0.9 * t_all)
+        st = synth.find_active_flight_start(t_all, thr_all, clip_duration_s=20.0, gap_intervals=[(25.0, 50.0)])
+        ov_gap = max(0.0, min(st + 20.0, 50.0) - max(st, 25.0))
+        self.assertEqual(ov_gap, 0.0, f"Auto-preview overlapped pause gap: start={st}")
+
+        # 2) EdgeTX .log with 20s recording gap must detect gap and output true silence inside gap
+        with tempfile.TemporaryDirectory() as td:
+            log_p = os.path.join(td, "gap_test.log")
+            lines = []
+            for k in range(200):  # 0.00..9.95s active hover
+                lines.append(f"{k * 0.05:.2f},0,0,0,0")
+            for k in range(200):  # 30.00..39.95s active hover after 20s gap
+                lines.append(f"{30.0 + k * 0.05:.2f},0,0,0,0")
+            with open(log_p, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            parsed = synth.parse_flylog_ext(log_p)
+            self.assertEqual(len(parsed["gap_intervals"]), 1)
+            gs, ge = parsed["gap_intervals"][0]
+            self.assertGreater(ge - gs, 19.5)
+
+            wav_p = os.path.join(td, "gap.wav")
+            synth.synthesize_from_flylog(log_p, wav_p, "cinewhoop", "cinematic", parsed_log=parsed)
+            sr, _, x = _read_wav_f64(wav_p)
+            gap_rms = _rms_db(x[int(12.0 * sr) : int(28.0 * sr)])
+            act_rms = _rms_db(x[int(2.0 * sr) : int(8.0 * sr)])
+            self.assertLess(gap_rms, -70.0, f"Expected silence inside LOG gap, got {gap_rms:.1f} dBFS")
+            self.assertGreater(act_rms, -25.0)
+
+            # 3) slice_and_encode_alac must reject <50% true valid coverage when gap_intervals present
+            with self.assertRaises(RuntimeError):
+                am.slice_and_encode_alac(
+                    wav_p,
+                    offset_s=0.0,
+                    target_duration_s=39.9,
+                    tmp_dir=td,
+                    min_coverage_ratio=0.5,
+                    gap_intervals=[(10.0, 35.0)],
+                )
+
+    @unittest.skipUnless(HAS_REAL_DATA, "Real footage fixtures not available")
+    def test_real_bbl_pause_gap_alignment_and_coverage_gate(self):
+        bbl = bp.parse_bbl(REAL_BBL)
+
+        def make_gapped(gs: float, ge: float):
+            keep = (bbl.t_s <= gs) | (bbl.t_s >= ge)
+            return bp.BBLData(
+                t_s=bbl.t_s[keep],
+                gyro_dps=bbl.gyro_dps[keep],
+                motor_norm=bbl.motor_norm[keep],
+                motor_raw=bbl.motor_raw[keep],
+                erpm=None,
+                rc_cmd=bbl.rc_cmd[keep] if bbl.rc_cmd is not None else None,
+                quat=bbl.quat[keep] if bbl.quat is not None else None,
+                vbat=None,
+                curr=None,
+                sample_rate_hz=bbl.sample_rate_hz,
+                duration_s=bbl.duration_s,
+                frame_count=int(np.sum(keep)),
+                headers=bbl.headers,
+                has_motor_data=True,
+                has_gyro_data=True,
+                has_valid_rpm=False,
+                gap_intervals=[(gs, ge)],
+            )
+
+        # Long gaps (20-68s and 15-72s) have <50% valid coverage and MUST be rejected
+        for gs, ge in ((20.0, 68.0), (15.0, 72.0)):
+            g_bbl = make_gapped(gs, ge)
+            with self.assertRaises(RuntimeError):
+                am.align_bbl_to_o4(REAL_MP4, REAL_BBL, srv.CACHE_DIR, bbl_data=g_bbl)
+
+        # Short pause (30-40s, ~88% valid coverage) MUST still align accurately near +684.8 ms
+        short_bbl = make_gapped(30.0, 40.0)
+        res = am.align_bbl_to_o4(REAL_MP4, REAL_BBL, srv.CACHE_DIR, bbl_data=short_bbl)
+        self.assertAlmostEqual(res["offset_ms"], 684.84, delta=5.0)
+        self.assertGreater(res["correlation"], 0.99)
+        self.assertGreater(res["valid_coverage"], 0.80)
+
+        # Same check on real EdgeTX .log with short pause (30-40s) vs long pause (15-72s)
+        with open(REAL_LOG, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.readlines()
+        with tempfile.TemporaryDirectory() as td:
+            def write_gapped_log(name, gs, ge):
+                p = os.path.join(td, name)
+                out_l = []
+                t0_log = None
+                for ln in raw_lines:
+                    s = ln.strip()
+                    if not s or s.startswith("#"):
+                        out_l.append(ln)
+                        continue
+                    tv = float(s.split(",", 1)[0])
+                    if t0_log is None:
+                        t0_log = tv
+                    rel = tv - t0_log
+                    if gs < rel < ge:
+                        continue
+                    out_l.append(ln)
+                with open(p, "w", encoding="utf-8") as fo:
+                    fo.writelines(out_l)
+                return p
+
+            long_log = write_gapped_log("long_gap.log", 15.0, 72.0)
+            with self.assertRaises(RuntimeError):
+                am.align_flylog_to_o4(REAL_MP4, long_log, srv.CACHE_DIR)
+
+            short_log = write_gapped_log("short_gap.log", 30.0, 40.0)
+            res_l = am.align_flylog_to_o4(REAL_MP4, short_log, srv.CACHE_DIR)
+            self.assertAlmostEqual(res_l["offset_ms"], 686.03, delta=10.0)
+            self.assertGreater(res_l["correlation"], 0.94)
+            self.assertGreater(res_l["valid_coverage"], 0.80)
+
+    def test_erpm_dropout_spike_rejection_and_pure_erpm_loudness(self):
+        # 1) 2ms/20ms/60ms zero dropouts & 65,000 RPM spike must NOT glitch pitch or affect other motors
+        fs = 500.0
+        n = int(4.0 * fs)
+        t_s = np.arange(n, dtype=np.float64) / fs
+        cfg = synth.DRONE_PRESETS["cinewhoop"]
+        rpm_const = 13500.0
+        m_val = ((rpm_const - cfg["rpm_idle"]) / (cfg["rpm_max"] - cfg["rpm_idle"])) ** (1.0 / cfg["rpm_curve"])
+        m_norm = np.full((n, 4), m_val, dtype=np.float64)
+        erpm = np.full((n, 4), rpm_const, dtype=np.float64)
+        erpm[250:251, 0] = 0.0        # 2 ms dropout
+        erpm[500:510, 0] = 0.0        # 20 ms dropout
+        erpm[900:930, 0] = 0.0        # 60 ms dropout
+        erpm[1300:1310, 0] = 65000.0  # 20 ms extreme spike
+
+        bbl_glitch = bp.BBLData(
+            t_s=t_s,
+            gyro_dps=np.zeros((n, 3), dtype=np.float64),
+            motor_norm=m_norm,
+            motor_raw=m_norm * 2000.0,
+            erpm=erpm,
+            rc_cmd=None,
+            quat=None,
+            vbat=None,
+            curr=None,
+            sample_rate_hz=fs,
+            duration_s=float(t_s[-1]),
+            frame_count=n,
+            headers={},
+            has_motor_data=True,
+            has_gyro_data=True,
+            has_valid_rpm=True,
+        )
+        tele = synth.telemetry_from_bbl(bbl_glitch, "cinewhoop")
+        self.assertIsNotNone(tele.rpm_mech)
+        self.assertGreater(float(np.min(tele.rpm_mech[:, 0])), 12500.0)
+        self.assertLess(float(np.max(tele.rpm_mech[:, 0])), 14500.0)
+        for c in (1, 2, 3):
+            self.assertAlmostEqual(float(np.min(tele.rpm_mech[:, c])), rpm_const, delta=10.0)
+            self.assertAlmostEqual(float(np.max(tele.rpm_mech[:, c])), rpm_const, delta=10.0)
+
+        # 2) Pure eRPM log (no motor[0..3]) ramping 4,800 -> 24,800 RPM must increase loudness & airflow
+        rpm_ramp = np.zeros((n, 4), dtype=np.float64)
+        rpm_ramp[: n // 2, :] = 4800.0
+        rpm_ramp[n // 2 :, :] = 24800.0
+        bbl_pure = bp.BBLData(
+            t_s=t_s,
+            gyro_dps=np.zeros((n, 3), dtype=np.float64),
+            motor_norm=np.zeros((n, 4), dtype=np.float64),
+            motor_raw=np.zeros((n, 4), dtype=np.float64),
+            erpm=rpm_ramp,
+            rc_cmd=None,
+            quat=None,
+            vbat=None,
+            curr=None,
+            sample_rate_hz=fs,
+            duration_s=float(t_s[-1]),
+            frame_count=n,
+            headers={},
+            has_motor_data=False,
+            has_gyro_data=True,
+            has_valid_rpm=True,
+        )
+        tele_pure = synth.telemetry_from_bbl(bbl_pure, "cinewhoop")
+        self.assertGreater(float(np.mean(tele_pure.airflow[-100:])), float(np.mean(tele_pure.airflow[:100])) + 0.30)
+        with tempfile.TemporaryDirectory() as td:
+            wp = os.path.join(td, "pure_erpm.wav")
+            synth.synthesize_telemetry_to_wav(tele_pure, wp, "cinewhoop", "cinematic")
+            sr, _, xp = _read_wav_f64(wp)
+            lo_db = _rms_db(xp[int(0.3 * sr) : int(1.7 * sr)])
+            hi_db = _rms_db(xp[int(2.3 * sr) : int(3.7 * sr)])
+            self.assertGreater(hi_db - lo_db, 6.0, f"Pure eRPM high-RPM ({hi_db:.1f}) should be louder than idle ({lo_db:.1f})")
+
 
 class TestMP4AndServer(unittest.TestCase):
     def test_mp4_table_validation_and_publish_modes(self):
@@ -358,7 +548,92 @@ class TestMP4AndServer(unittest.TestCase):
             for bad in ({"items": None}, {"items": [], "style": 1}, {"items": [{}], "mode": "bad"}):
                 st, _ = req("POST", "/api/run-job", bad)
                 self.assertEqual(st, 400)
+                self.assertFalse(srv.RENDER_LOCK.locked())
                 self.assertFalse(srv.PIPELINE_LOCK.locked())
+
+            # P0-04: Explicit preview_source in 'both' mode must NEVER silently cross-play the other file
+            with tempfile.TemporaryDirectory() as td:
+                valid_log = os.path.join(td, "valid.log")
+                with open(valid_log, "w", encoding="utf-8") as f:
+                    f.write("\n".join([f"{i*0.05:.2f},0,0,0,0" for i in range(60)]) + "\n")
+                missing_bbl = os.path.join(td, "missing.bbl")
+                st_b, _ = req(
+                    "POST",
+                    "/api/preview-audio",
+                    {"mode": "both", "preview_source": "bbl", "bbl_path": missing_bbl, "log_path": valid_log},
+                )
+                self.assertEqual(st_b, 500)
+
+                if HAS_REAL_DATA:
+                    missing_log = os.path.join(td, "missing.log")
+                    st_l, _ = req(
+                        "POST",
+                        "/api/preview-audio",
+                        {"mode": "both", "preview_source": "log", "bbl_path": REAL_BBL, "log_path": missing_log},
+                    )
+                    self.assertEqual(st_l, 500)
+
+                st_inv, _ = req(
+                    "POST",
+                    "/api/preview-audio",
+                    {"mode": "both", "preview_source": "invalid", "bbl_path": missing_bbl, "log_path": valid_log},
+                )
+                self.assertEqual(st_inv, 400)
+
+            # P0-05: Atomic single RENDER_LOCK between /api/preview-audio and /api/run-job
+            self.assertIs(srv.RENDER_LOCK, srv.PIPELINE_LOCK)
+            orig_preview_fn = srv._generate_preview_audio
+            orig_worker_fn = srv._run_pipeline_worker
+            entered = threading.Event()
+            release = threading.Event()
+
+            def slow_preview(_body):
+                entered.set()
+                release.wait(timeout=5.0)
+                return {"ok": True}
+
+            def slow_worker(jid, _params):
+                try:
+                    entered.set()
+                    release.wait(timeout=5.0)
+                finally:
+                    srv._RENDER_STATE["owner"] = ""
+                    srv.RENDER_LOCK.release()
+
+            srv._generate_preview_audio = slow_preview
+            srv._run_pipeline_worker = slow_worker
+            try:
+                # Race concurrent preview + run-job via barrier: strictly one 200 and one 409
+                barrier = threading.Barrier(2)
+                statuses = []
+
+                def fire_preview():
+                    barrier.wait()
+                    st, _ = req("POST", "/api/preview-audio", {"mode": "bbl"})
+                    statuses.append(("preview", st))
+
+                def fire_job():
+                    barrier.wait()
+                    st, _ = req("POST", "/api/run-job", {"mode": "bbl", "items": [{"mp4_path": "a.mp4"}]})
+                    statuses.append(("job", st))
+
+                t1 = threading.Thread(target=fire_preview)
+                t2 = threading.Thread(target=fire_job)
+                t1.start()
+                t2.start()
+                self.assertTrue(entered.wait(timeout=3.0))
+                # Wait briefly so the loser hits 409 before we release the winner
+                import time as _t
+                _t.sleep(0.15)
+                release.set()
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                codes = sorted(s for _, s in statuses)
+                self.assertEqual(codes, [200, 409], f"Expected strict atomic exclusion [200, 409], got {statuses}")
+                self.assertFalse(srv.RENDER_LOCK.locked())
+            finally:
+                srv._generate_preview_audio = orig_preview_fn
+                srv._run_pipeline_worker = orig_worker_fn
         finally:
             httpd.shutdown()
             httpd.server_close()

@@ -57,7 +57,7 @@ PREVIEW_DIR = os.path.join(CACHE_DIR, "previews")
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(PREVIEW_DIR, exist_ok=True)
 
-ENGINE_CACHE_VERSION = "v4.5.1"
+ENGINE_CACHE_VERSION = "v4.5.2"
 MAX_STORED_JOBS = 20
 MAX_PREVIEW_FILES = 10
 MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
@@ -66,8 +66,9 @@ FIXED_RESPONSE_COMP_MS = 12.0
 JOBS: Dict[str, Dict] = {}
 JOBS_LOCK = threading.Lock()
 TK_LOCK = threading.Lock()
-PIPELINE_LOCK = threading.Lock()
-PREVIEW_LOCK = threading.Lock()
+RENDER_LOCK = threading.Lock()
+PIPELINE_LOCK = RENDER_LOCK  # Backwards-compatible alias
+_RENDER_STATE = {"owner": ""}
 
 # Bounded in-memory LRU caches to speed up iterative slider previewing
 _MEM_CACHE_LOCK = threading.Lock()
@@ -850,15 +851,15 @@ def _generate_preview_audio(body: Any) -> Dict:
     log_path = log_path.strip() if isinstance(log_path, str) else ""
     mp4_paths = _extract_item_mp4_paths(body)
 
-    # Decide preview source; in 'both' mode honor explicit preview_source ('bbl' | 'log')
+    # Decide preview source; in 'both' mode strictly honor explicit preview_source ('bbl' | 'log')
     pref_src = body.get("preview_source")
     pref_src = pref_src.strip().lower() if isinstance(pref_src, str) else ""
+    if pref_src and pref_src not in ("bbl", "log"):
+        raise BadRequestError(f"不支持的试听来源 preview_source: {pref_src}")
     use_kind = mode
     if mode == "both":
-        if pref_src == "log" and log_path and os.path.isfile(log_path):
-            use_kind = "log"
-        elif pref_src == "bbl" and bbl_path and os.path.isfile(bbl_path):
-            use_kind = "bbl"
+        if pref_src in ("bbl", "log"):
+            use_kind = pref_src
         elif bbl_path and os.path.isfile(bbl_path):
             use_kind = "bbl"
         elif log_path and os.path.isfile(log_path):
@@ -882,7 +883,20 @@ def _generate_preview_audio(body: Any) -> Dict:
             eff_clip = None
         else:
             if req_start is None:
-                eff_start = find_active_flight_start(bbl_data.t_s, np.mean(bbl_data.motor_norm, axis=1), clip_dur)
+                if getattr(bbl_data, "has_motor_data", True):
+                    thr_scan = np.mean(bbl_data.motor_norm, axis=1)
+                elif bbl_data.erpm is not None and getattr(bbl_data, "has_valid_rpm", False):
+                    cfg_p = DRONE_PRESETS.get(preset, DRONE_PRESETS["cinewhoop"])
+                    r_span = max(1.0, float(cfg_p["rpm_max"] - cfg_p["rpm_idle"]))
+                    thr_scan = np.clip((np.mean(bbl_data.erpm, axis=1) - cfg_p["rpm_idle"]) / r_span, 0.0, 1.0)
+                else:
+                    thr_scan = np.mean(bbl_data.motor_norm, axis=1)
+                eff_start = find_active_flight_start(
+                    bbl_data.t_s,
+                    thr_scan,
+                    clip_dur,
+                    gap_intervals=getattr(bbl_data, "gap_intervals", None),
+                )
                 auto_start = True
             else:
                 max_st = max(0.0, full_dur - min(clip_dur, 1.0))
@@ -938,7 +952,12 @@ def _generate_preview_audio(body: Any) -> Dict:
         else:
             if req_start is None:
                 thr_01 = np.clip((parsed_log["sticks"][:, 0] + 1024.0) / 2048.0, 0.0, 1.0)
-                eff_start = find_active_flight_start(t_log, thr_01, clip_dur)
+                eff_start = find_active_flight_start(
+                    t_log,
+                    thr_01,
+                    clip_dur,
+                    gap_intervals=parsed_log.get("gap_intervals"),
+                )
                 auto_start = True
             else:
                 max_st = max(0.0, full_dur - min(clip_dur, 1.0))
@@ -1164,6 +1183,7 @@ def _run_pipeline_worker(job_id: str, params: Dict):
                                 align_info["offset_s"],
                                 log_cb=log_cb,
                                 keep_versions=keep_versions,
+                                gap_intervals=getattr(bbl_data, "gap_intervals", None),
                                 progress_cb=lambda p: _update_job(
                                     job_id, progress=round((base_pct + span_pct * (0.60 + 0.40 * p)) * 100, 1)
                                 ),
@@ -1243,6 +1263,7 @@ def _run_pipeline_worker(job_id: str, params: Dict):
                                 align_info["offset_s"],
                                 log_cb=log_cb,
                                 keep_versions=keep_versions,
+                                gap_intervals=align_info.get("gap_intervals"),
                                 progress_cb=lambda p: _update_job(
                                     job_id, progress=round((base_pct + span_pct * (0.60 + 0.40 * p)) * 100, 1)
                                 ),
@@ -1301,7 +1322,8 @@ def _run_pipeline_worker(job_id: str, params: Dict):
         _append_log(job_id, f"错误: {err_msg}")
         _update_job(job_id, status="error", error=err_msg, results=results, failed=failed)
     finally:
-        PIPELINE_LOCK.release()
+        _RENDER_STATE["owner"] = ""
+        RENDER_LOCK.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1611,28 +1633,35 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if parsed.path == "/api/preview-audio":
-                if PIPELINE_LOCK.locked():
-                    self._send_json({"error": "当前正在执行正式无损合并任务，请等待任务完成后再试听"}, 409)
+                if not RENDER_LOCK.acquire(blocking=False):
+                    msg = (
+                        "当前正在执行正式无损合并任务，请等待任务完成后再试听"
+                        if _RENDER_STATE["owner"] == "pipeline"
+                        else "正在渲染上一次试听音频，请稍候 1~2 秒"
+                    )
+                    self._send_json({"error": msg}, 409)
                     return
-                if not PREVIEW_LOCK.acquire(blocking=False):
-                    self._send_json({"error": "正在渲染上一次试听音频，请稍候 1~2 秒"}, 409)
-                    return
+                _RENDER_STATE["owner"] = "preview"
                 try:
                     res = _generate_preview_audio(body)
                 finally:
-                    PREVIEW_LOCK.release()
+                    _RENDER_STATE["owner"] = ""
+                    RENDER_LOCK.release()
                 self._send_json(res)
                 return
 
             if parsed.path == "/api/run-job":
                 # P0-06: Validate payload strictly BEFORE acquiring global lock!
                 params = _validate_run_job_payload(body)
-                if PREVIEW_LOCK.locked():
-                    self._send_json({"error": "正在完成试听渲染，请 1 秒后再点击合并"}, 409)
+                if not RENDER_LOCK.acquire(blocking=False):
+                    msg = (
+                        "正在完成试听渲染，请 1 秒后再点击合并"
+                        if _RENDER_STATE["owner"] == "preview"
+                        else "当前已有任务正在执行，请等待当前任务结束后再开始新任务"
+                    )
+                    self._send_json({"error": msg}, 409)
                     return
-                if not PIPELINE_LOCK.acquire(blocking=False):
-                    self._send_json({"error": "当前已有任务正在执行，请等待当前任务结束后再开始新任务"}, 409)
-                    return
+                _RENDER_STATE["owner"] = "pipeline"
                 jid = uuid.uuid4().hex[:10]
                 with JOBS_LOCK:
                     JOBS[jid] = {
@@ -1651,7 +1680,8 @@ class Handler(BaseHTTPRequestHandler):
                     th.start()
                 except Exception as exc:
                     _update_job(job_id=jid, status="error", error=_fmt_exc(exc))
-                    PIPELINE_LOCK.release()
+                    _RENDER_STATE["owner"] = ""
+                    RENDER_LOCK.release()
                     raise
                 self._send_json({"job_id": jid})
                 return

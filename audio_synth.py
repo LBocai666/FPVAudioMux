@@ -336,54 +336,85 @@ def find_active_flight_start(
     t_s: np.ndarray,
     throttle_01: np.ndarray,
     clip_duration_s: float = 20.0,
+    gap_intervals: Optional[List[Tuple[float, float]]] = None,
 ) -> float:
     """
     Automatically pick an informative preview start time (seconds) that skips dead
-    on-ground idle while capturing takeoff/hover/climb/throttle-drop contrast.
+    on-ground idle and recording pause gaps while capturing takeoff/hover/climb contrast.
     """
     if len(t_s) < 20:
         return 0.0
-    total_dur = float(t_s[-1] - t_s[0])
+    t0_ref = float(t_s[0])
+    total_dur = float(t_s[-1] - t0_ref)
     clip_d = float(clip_duration_s)
     if total_dur <= clip_d + 1.0:
         return 0.0
 
     fs_scan = 10.0
     t_grid = np.arange(0.0, total_dur, 1.0 / fs_scan, dtype=np.float64)
-    thr = np.interp(t_grid, t_s - t_s[0], np.clip(throttle_01, 0.0, 1.0))
+    thr = np.interp(t_grid, t_s - t0_ref, np.clip(throttle_01, 0.0, 1.0))
     win_n = max(10, int(round(clip_d * fs_scan)))
     if len(thr) <= win_n:
         return 0.0
 
-    air_idxs = np.where(thr > 0.22)[0]
+    valid_grid = np.ones(len(t_grid), dtype=bool)
+    if gap_intervals:
+        for gs, ge in gap_intervals:
+            if float(ge) - float(gs) > 0.15:
+                valid_grid[(t_grid > float(gs) - t0_ref) & (t_grid < float(ge) - t0_ref)] = False
+        thr[~valid_grid] = 0.0
+
+    air_idxs = np.where(valid_grid & (thr > 0.22))[0]
     first_air_s = float(air_idxs[0] / fs_scan) if len(air_idxs) else 0.0
 
     step = 5  # 0.5 s
-    best_score = -1e9
-    best_start = max(0.0, first_air_s - 0.8)
+    best_clean_score = -1e9
+    best_clean_start: Optional[float] = None
+    best_fallback_score = -1e9
+    best_fallback_start = max(0.0, first_air_s - 0.8)
     max_i = len(thr) - win_n
 
     dthr = np.abs(np.diff(thr, prepend=thr[0])) * fs_scan
+    if gap_intervals:
+        dthr[~valid_grid] = 0.0
+
     for i in range(0, max_i + 1, step):
+        vseg = valid_grid[i : i + win_n]
+        valid_frac = float(np.mean(vseg))
+        if valid_frac < 0.20:
+            continue
         seg = thr[i : i + win_n]
         dseg = dthr[i : i + win_n]
-        air_frac = float(np.mean(seg > 0.16))
-        if air_frac < 0.45:
-            continue
-        p95 = float(np.percentile(seg, 95))
-        p15 = float(np.percentile(seg, 15))
+        air_frac = float(np.mean(vseg & (seg > 0.16)))
+        valid_vals = seg[vseg]
+        p95 = float(np.percentile(valid_vals, 95))
+        p15 = float(np.percentile(valid_vals, 15))
         dyn_span = p95 - p15
-        activity = float(np.std(seg)) + 0.35 * float(np.mean(dseg))
+        activity = float(np.std(valid_vals)) + 0.35 * float(np.mean(dseg[vseg]))
         t_cand = i / fs_scan
         early_bonus = 0.14 * math.exp(-max(0.0, t_cand - first_air_s) / 22.0)
         lead_idle_pen = 0.25 if (first_air_s - t_cand) > 2.0 else 0.0
-        score = 0.65 * air_frac + 1.35 * dyn_span + 1.10 * activity + early_bonus - lead_idle_pen
-        if score > best_score:
-            best_score = score
-            best_start = t_cand
+        base_score = 0.65 * air_frac + 1.35 * dyn_span + 1.10 * activity + early_bonus - lead_idle_pen
+
+        if valid_frac >= 0.995 and air_frac >= 0.45:
+            if base_score > best_clean_score:
+                best_clean_score = base_score
+                best_clean_start = t_cand
+
+        fb_score = base_score + 2.5 * valid_frac
+        if fb_score > best_fallback_score:
+            best_fallback_score = fb_score
+            best_fallback_start = t_cand
+
+    best_start = best_clean_start if best_clean_start is not None else best_fallback_start
 
     if abs(best_start - first_air_s) < 1.2 and first_air_s > 0.6:
-        best_start = max(0.0, first_air_s - 0.6)
+        cand_shift = max(0.0, first_air_s - 0.6)
+        i_shift = int(round(cand_shift * fs_scan))
+        if best_clean_start is None or (
+            i_shift + win_n <= len(valid_grid) and float(np.mean(valid_grid[i_shift : i_shift + win_n])) >= 0.995
+        ):
+            best_start = cand_shift
 
     best_start = min(best_start, max(0.0, total_dur - clip_d))
     return round(float(best_start), 2)
@@ -783,9 +814,41 @@ def telemetry_from_bbl(
     if not math.isfinite(full_dur) or full_dur <= 0.25 or full_dur > MAX_SYNTH_DURATION_S:
         raise RuntimeError(f"黑匣子有效时长异常 ({full_dur:.2f}s)，超出安全合成范围 (0.25–{MAX_SYNTH_DURATION_S:.0f}s)")
     gap_intervals = list(getattr(bbl_data, "gap_intervals", []) or [])
-    full_m_mean = np.mean(bbl_data.motor_norm, axis=1)
+
+    # P0-03: Pre-validate eRPM at native BBL rate; for pure-eRPM logs (missing motor[]), invert
+    # preset RPM curve into synthetic motor load so mastering/airflow/dynamics track real thrust.
+    rpm_min_ok = max(400.0, cfg["rpm_idle"] * 0.35)
+    rpm_max_ok = cfg["rpm_max"] * 1.85
+    erpm_clean_src = None
+    erpm_ok_src = None
+    if bbl_data.erpm is not None and has_valid_rpm:
+        erpm_clean_src = np.empty_like(bbl_data.erpm, dtype=np.float64)
+        erpm_ok_src = np.zeros_like(bbl_data.erpm, dtype=np.float64)
+        for c in range(4):
+            ec = bbl_data.erpm[:, c]
+            ok_c_src = np.isfinite(ec) & (ec >= rpm_min_ok) & (ec <= rpm_max_ok)
+            erpm_ok_src[:, c] = ok_c_src.astype(np.float64)
+            if np.all(ok_c_src):
+                erpm_clean_src[:, c] = ec
+            elif np.any(ok_c_src):
+                erpm_clean_src[:, c] = np.interp(bbl_data.t_s, bbl_data.t_s[ok_c_src], ec[ok_c_src])
+            else:
+                erpm_clean_src[:, c] = cfg["rpm_idle"]
+
+    if has_motors:
+        motor_norm_src = bbl_data.motor_norm
+    else:
+        # Pure-eRPM fallback: invert preset RPM curve into equivalent [0, 1] motor load
+        rpm_span = max(1.0, float(cfg["rpm_max"] - cfg["rpm_idle"]))
+        inv_exp = 1.0 / max(0.1, float(cfg["rpm_curve"]))
+        motor_norm_src = np.power(
+            np.clip((erpm_clean_src - cfg["rpm_idle"]) / rpm_span, 0.0, 1.0),
+            inv_exp,
+        )
+
+    full_m_mean = np.mean(motor_norm_src, axis=1)
     ref_load_full = _compute_full_ref_load(bbl_data.t_s, full_m_mean, gap_intervals)
-    stable_seed = _compute_stable_log_seed("bbl", bbl_data.t_s, bbl_data.motor_norm)
+    stable_seed = _compute_stable_log_seed("bbl", bbl_data.t_s, motor_norm_src)
 
     buf_start, buf_end, trim_lead_n, trim_len_n, exact_dur = _compute_window_slice(
         full_dur, start_s, clip_duration_s, max_duration_s
@@ -798,32 +861,29 @@ def telemetry_from_bbl(
 
     valid_mask = _build_valid_mask_for_gaps(t_abs, gap_intervals)
 
-    m_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.motor_norm[:, c]) for c in range(4)], axis=1)
+    m_raw = np.stack([np.interp(t_abs, bbl_data.t_s, motor_norm_src[:, c]) for c in range(4)], axis=1)
     # Anti-aliased downsample of BBL gyro (e.g. 500 Hz -> 250 Hz, cutoff 108 Hz)
     g_raw = resample_antialiased(bbl_data.t_s, bbl_data.gyro_dps, t_abs, fs_ctrl, cutoff_hz=108.0)
     m_raw *= valid_mask[:, None]
     g_raw *= valid_mask[:, None]
 
-    # Per-motor validated eRPM with smooth fallback to motor-command model on dropouts/spikes
+    # Per-motor validated eRPM: replace invalid dropouts/spikes BEFORE confidence smoothing
+    # so 2-60 ms telemetry glitches can never leak into synthesized pitch.
     rpm_mech = None
-    if bbl_data.erpm is not None and has_valid_rpm:
-        rpm_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.erpm[:, c]) for c in range(4)], axis=1)
+    if erpm_clean_src is not None and erpm_ok_src is not None:
         rpm_model = cfg["rpm_idle"] + (cfg["rpm_max"] - cfg["rpm_idle"]) * np.power(
             np.clip(m_raw, 0.0, 1.0), cfg["rpm_curve"]
         )
-        rpm_blended = np.empty_like(rpm_raw)
+        rpm_blended = np.empty((len(t_abs), 4), dtype=np.float64)
         for c in range(4):
-            rc = rpm_raw[:, c]
+            rc = np.interp(t_abs, bbl_data.t_s, erpm_clean_src[:, c])
+            ok_interp = np.interp(t_abs, bbl_data.t_s, erpm_ok_src[:, c]) > 0.999
             dr = np.abs(np.gradient(rc, 1.0 / fs_ctrl))
-            ok_c = (
-                np.isfinite(rc)
-                & (rc >= max(400.0, cfg["rpm_idle"] * 0.35))
-                & (rc <= cfg["rpm_max"] * 2.2)
-                & (dr <= 180_000.0)
-            ).astype(np.float64)
-            # Smooth confidence over ~80ms to avoid clicks during brief telemetry dropouts
-            conf_c = _smooth_1d(ok_c, max(3, int(round(0.08 * fs_ctrl))))
-            rpm_blended[:, c] = conf_c * np.clip(rc, 0.0, cfg["rpm_max"] * 2.2) + (1.0 - conf_c) * rpm_model[:, c]
+            valid_c = ok_interp & np.isfinite(rc) & (rc >= rpm_min_ok) & (rc <= rpm_max_ok) & (dr <= 180_000.0)
+            fallback_c = rpm_model[:, c]
+            safe_rc = np.where(valid_c, rc, fallback_c)
+            conf_c = _smooth_1d(valid_c.astype(np.float64), max(3, int(round(0.08 * fs_ctrl))))
+            rpm_blended[:, c] = conf_c * safe_rc + (1.0 - conf_c) * fallback_c
         rpm_mech = rpm_blended
 
     m_smooth = _asymmetric_smooth(m_raw, fs_ctrl, cfg["motor_tau_up"], cfg["motor_tau_down"])
@@ -977,12 +1037,18 @@ def parse_flylog_ext(log_path: str) -> Dict:
     total_dur = float(t[-1])
     if not math.isfinite(total_dur) or total_dur <= 0.25 or total_dur > MAX_SYNTH_DURATION_S:
         raise RuntimeError(f"遥控器 .log 时长异常 ({total_dur:.2f}s)，超出安全合成范围 (0.25–{MAX_SYNTH_DURATION_S:.0f}s)")
+    dt_post = np.diff(t)
+    gap_intervals: List[Tuple[float, float]] = [
+        (float(t[gi]), float(t[gi + 1]))
+        for gi in np.where(dt_post > 0.50)[0]
+    ]
     res: Dict = {
         "t_s": t,
         "sticks": arr[:, 1:5],
         "vbat": None,
         "curr": None,
         "fm": None,
+        "gap_intervals": gap_intervals,
         "format": "fpvmux_v1" if col_names else "flylog_legacy",
     }
 
@@ -1022,8 +1088,9 @@ def telemetry_from_flylog(
     sticks = parsed["sticks"]
 
     full_dur = float(t_log[-1])
+    gap_intervals = list(parsed.get("gap_intervals") or [])
     full_thr_01 = np.clip((sticks[:, 0] + 1024.0) / 2048.0, 0.0, 1.0)
-    ref_load_full = _compute_full_ref_load(t_log, full_thr_01, None)
+    ref_load_full = _compute_full_ref_load(t_log, full_thr_01, gap_intervals)
     stable_seed = _compute_stable_log_seed("log", t_log, sticks)
 
     buf_start, buf_end, trim_lead_n, trim_len_n, exact_dur = _compute_window_slice(
@@ -1035,17 +1102,19 @@ def telemetry_from_flylog(
     if len(t_abs) < 25:
         raise RuntimeError("遥控器日志有效时长过短，无法合成音频")
 
+    log_valid_mask = _build_valid_mask_for_gaps(t_abs, gap_intervals)
+
     s_interp = np.stack([np.interp(t_abs, t_log, sticks[:, c]) for c in range(4)], axis=1)
     s_smooth = np.stack([_smooth_1d(s_interp[:, c], int(0.028 * fs_ctrl)) for c in range(4)], axis=1)
 
-    thr = np.clip((s_smooth[:, 0] + 1024.0) / 2048.0, 0.0, 1.0)
-    yaw = np.clip(s_smooth[:, 1] / 1024.0, -1.0, 1.0)
-    pitch = np.clip(s_smooth[:, 2] / 1024.0, -1.0, 1.0)
-    roll = np.clip(s_smooth[:, 3] / 1024.0, -1.0, 1.0)
+    thr = np.clip((s_smooth[:, 0] + 1024.0) / 2048.0, 0.0, 1.0) * log_valid_mask
+    yaw = np.clip(s_smooth[:, 1] / 1024.0, -1.0, 1.0) * log_valid_mask
+    pitch = np.clip(s_smooth[:, 2] / 1024.0, -1.0, 1.0) * log_valid_mask
+    roll = np.clip(s_smooth[:, 3] / 1024.0, -1.0, 1.0) * log_valid_mask
 
-    d_roll = np.clip(np.gradient(roll, 1.0 / fs_ctrl) / 8.0, -0.35, 0.35)
-    d_pitch = np.clip(np.gradient(pitch, 1.0 / fs_ctrl) / 8.0, -0.35, 0.35)
-    d_yaw = np.clip(np.gradient(yaw, 1.0 / fs_ctrl) / 8.0, -0.30, 0.30)
+    d_roll = np.clip(np.gradient(roll, 1.0 / fs_ctrl) / 8.0, -0.35, 0.35) * log_valid_mask
+    d_pitch = np.clip(np.gradient(pitch, 1.0 / fs_ctrl) / 8.0, -0.35, 0.35) * log_valid_mask
+    d_yaw = np.clip(np.gradient(yaw, 1.0 / fs_ctrl) / 8.0, -0.30, 0.30) * log_valid_mask
 
     in_flight = np.clip((thr - 0.07) / 0.14, 0.0, 1.0)
     r_eff = (0.12 * roll + 0.07 * d_roll) * in_flight
@@ -1074,8 +1143,8 @@ def telemetry_from_flylog(
         w_o4 = np.asarray(o4_fusion["w_o4"], dtype=np.float64)
         off_s = float(o4_fusion.get("offset_s", 0.0))
         t_query = t_abs - off_s
-        valid_mask = (t_query >= t_o4[0]) & (t_query <= t_o4[-1])
-        if np.mean(valid_mask) >= 0.25 and len(t_o4) > 100:
+        o4_valid_mask = (t_query >= t_o4[0]) & (t_query <= t_o4[-1]) & (log_valid_mask > 0.5)
+        if np.mean(o4_valid_mask) >= 0.25 and len(t_o4) > 100:
             o4_fused = True
             # P0-01: Zero-phase anti-aliased downsample (2000 Hz -> 250 Hz, cutoff 108 Hz)
             # eliminates frame vibration folding (200-500 Hz) into 14-95 Hz propwash band!
@@ -1092,7 +1161,7 @@ def telemetry_from_flylog(
                     rot_conf = 0.0
             else:
                 # Fit orthogonal rotation directly on overlapping window if caller did not pass R
-                ov = valid_mask
+                ov = o4_valid_mask
                 if int(np.sum(ov)) >= 60:
                     w_sm_fit = np.stack([_smooth_1d(w_res_raw[ov, c], int(0.05 * fs_ctrl)) for c in range(3)], axis=1)
                     st_body = np.stack([roll[ov], pitch[ov], -yaw[ov]], axis=1)
@@ -1101,7 +1170,7 @@ def telemetry_from_flylog(
                     R_mat, rot_conf = np.eye(3, dtype=np.float64), 0.0
 
             w_res_body = w_res_raw @ R_mat
-            vm = _smooth_1d(valid_mask.astype(np.float64), int(0.15 * fs_ctrl))
+            vm = _smooth_1d(o4_valid_mask.astype(np.float64), int(0.15 * fs_ctrl))
 
             # Directional fusion weighted by rotation confidence; rotation-invariant vibration always active!
             dir_w = vm * rot_conf
@@ -1125,7 +1194,8 @@ def telemetry_from_flylog(
                 m_virt[:, 2] += gx + gy + gz
                 m_virt[:, 3] += gx - gy - gz
 
-    m_virt = np.clip(m_virt, 0.0, 1.0)
+    m_virt = np.clip(m_virt, 0.0, 1.0) * log_valid_mask[:, None]
+    gyro_dps *= log_valid_mask[:, None]
     m_smooth = _asymmetric_smooth(m_virt, fs_ctrl, cfg["motor_tau_up"], cfg["motor_tau_down"])
 
     vbat_scale = np.ones_like(t_abs)
@@ -1181,9 +1251,9 @@ def telemetry_from_flylog(
         motor_norm=m_smooth,
         rpm_mech=None,
         gyro_dps=gyro_dps,
-        propwash=propwash,
-        punch=punch,
-        airflow=airflow,
+        propwash=propwash * log_valid_mask,
+        punch=punch * log_valid_mask,
+        airflow=airflow * log_valid_mask,
         vbat_scale=vbat_scale,
         source_kind="log",
         o4_fused=o4_fused,
@@ -1191,6 +1261,8 @@ def telemetry_from_flylog(
         trim_dur_s=exact_dur,
         trim_lead_n=trim_lead_n,
         trim_len_n=trim_len_n,
+        valid_mask=log_valid_mask,
+        gap_intervals=gap_intervals,
         ref_load_full=ref_load_full,
         stable_seed=stable_seed,
     )

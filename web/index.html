@@ -1306,7 +1306,7 @@
       <!-- BATCH VIEW -->
       <div id="viewBatch" class="field-stack hidden">
         <div class="folder-bar">
-          <input id="bFolder" class="path-input" type="text" placeholder="选择包含 O4 原片 MP4 与 .bbl / .log 的外场素材目录" />
+          <input id="bFolder" class="path-input" type="text" placeholder="选择包含 O4 原片 MP4 与 .bbl / .log 的外场素材目录" oninput="onBatchFolderInput()" />
           <button type="button" class="btn" onclick="pickFolder()">选择文件夹</button>
           <button type="button" class="btn" onclick="scanFolder()">重新扫描</button>
         </div>
@@ -1377,6 +1377,9 @@
     let currentTab = 'single';
     let currentMode = 'bbl';
     let batchData = null;
+    let scanRequestId = 0;
+    let batchScanning = false;
+    let scannedBatchFolder = '';
     let audioSchema = null;
     let currentTuning = {};
     let keepVersions = false;
@@ -2154,9 +2157,11 @@
     function updateActionButtons() {
       document.getElementById('btnPreview').disabled = previewRunning || jobRunning;
       document.getElementById('btnRunSingle').disabled = jobRunning || previewRunning;
-      const n = batchData ? batchData.pairs.filter(p => p.checked && isPairRunnableInMode(p)).length : 0;
+      const curFolder = document.getElementById('bFolder').value.trim();
+      const batchReady = Boolean(batchData && !batchScanning && curFolder && curFolder === scannedBatchFolder);
+      const n = batchReady ? batchData.pairs.filter(p => p.checked && isPairRunnableInMode(p)).length : 0;
       const bBtn = document.getElementById('btnRunBatch');
-      bBtn.disabled = jobRunning || previewRunning || n === 0;
+      bBtn.disabled = jobRunning || previewRunning || !batchReady || n === 0;
       bBtn.lastChild.textContent = n > 0 ? ` 批量处理已勾选 (${n})` : ' 批量处理已勾选项';
     }
 
@@ -2331,17 +2336,51 @@
       }
     }
 
+    function onBatchFolderInput() {
+      const cur = document.getElementById('bFolder').value.trim();
+      if (cur && cur === scannedBatchFolder && batchData && !batchScanning) return;
+      scanRequestId++;
+      batchScanning = false;
+      batchData = null;
+      scannedBatchFolder = '';
+      const tbody = document.getElementById('batchTbody');
+      tbody.innerHTML = cur
+        ? '<tr><td colspan="5" style="color: var(--text-3); text-align:center; padding:24px;">目录已修改，请点击「重新扫描」确认新目录素材配对</td></tr>'
+        : '<tr><td colspan="5" style="color: var(--text-3); text-align:center; padding:24px;">请选择素材文件夹以自动扫描并配对</td></tr>';
+      document.getElementById('batchSkipped').classList.add('hidden');
+      const chkAll = document.getElementById('chkAll');
+      chkAll.checked = false;
+      chkAll.indeterminate = false;
+      updateActionButtons();
+    }
+
     async function scanFolder() {
       const folder = document.getElementById('bFolder').value.trim();
-      if (!folder) return;
+      if (!folder) {
+        onBatchFolderInput();
+        return;
+      }
       hideError();
+      const reqId = ++scanRequestId;
+      batchScanning = true;
+      batchData = null;
+      scannedBatchFolder = '';
+      document.getElementById('batchSkipped').classList.add('hidden');
+      const chkAll = document.getElementById('chkAll');
+      chkAll.checked = false;
+      chkAll.indeterminate = false;
+      updateActionButtons();
       const tbody = document.getElementById('batchTbody');
       tbody.innerHTML = '<tr><td colspan="5" style="color: var(--text-2); text-align:center; padding:20px;">正在扫描原片流与日志时长...</td></tr>';
       try {
-        batchData = await api('/api/scan-folder', {
+        const res = await api('/api/scan-folder', {
           method: 'POST',
           body: JSON.stringify({ folder }),
         });
+        if (reqId !== scanRequestId || folder !== document.getElementById('bFolder').value.trim()) return;
+        batchScanning = false;
+        batchData = res;
+        scannedBatchFolder = folder;
         // Set default checked cleanly according to active mode & confidence
         batchData.pairs.forEach(pair => {
           if (currentMode === 'bbl') pair.checked = !!pair.bbl_confident;
@@ -2350,8 +2389,13 @@
         });
         renderBatchTable();
       } catch (e) {
+        if (reqId !== scanRequestId) return;
+        batchScanning = false;
+        batchData = null;
+        scannedBatchFolder = '';
         tbody.innerHTML = '<tr><td colspan="5" style="color: var(--err); text-align:center; padding:20px;">扫描失败</td></tr>';
         showError(e.message);
+        updateActionButtons();
       }
     }
 
@@ -2740,7 +2784,10 @@
     }
 
     function runBatch() {
-      if (!batchData) return;
+      const curFolder = document.getElementById('bFolder').value.trim();
+      if (batchScanning || !batchData || !curFolder || curFolder !== scannedBatchFolder) {
+        return showError('素材目录已修改或正在扫描中，请先完成扫描后再开始批量处理');
+      }
       const items = [];
       const seenBbl = new Set();
       const seenLog = new Set();
