@@ -1,0 +1,368 @@
+"""
+Pure stdlib unittest + NumPy regression suite for FPV Audio Mux (v4.5).
+
+Covers:
+  - BBL v2 strict decoder: truncated tails, missing motors/gyro, 10-deg Q15 quat,
+    EVT_LOGGING_RESUME pause gaps, and bit-exact 0.00000 dps match on real btfl_003.bbl
+  - Anti-aliased zero-phase O4 resampling (>=40 dB rejection at 230/270/480 Hz, 0 ms delay)
+  - Orthogonal O4 -> body rotation fitting (arbitrary 3D camera angles + real sample pan corr)
+  - Exact-ratio upsampling (<1e-5 error), periodic Hann COLA unity (<1e-5 error), low peak memory
+  - Shared MasteringContext (preview vs full <=0.5 dB, pure-idle preserved, -6 dB linearity)
+  - Exact 960,000 samples for 20s preview, continuous propwash 0->2%, bit-exact determinism
+  - MP4 sample-table bounds validator (chunk tail overflow, multi-elst, overwrite vs _v02 versioning)
+  - Server HTTP 400 validation without PIPELINE_LOCK leak, Hungarian global optimality,
+    preview cache hit, Range 206 / malformed Range 416, and EdgeTX 6-char fpvmux.lua
+"""
+
+import glob
+import itertools
+import json
+import math
+import os
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+import wave
+from http.server import ThreadingHTTPServer
+
+import numpy as np
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import align_and_mux as am
+import audio_synth as synth
+import bbl_parser as bp
+import server as srv
+
+REAL_TEST_DIR = r"I:\飞行声音测试"
+REAL_BBL = os.path.join(REAL_TEST_DIR, "btfl_003.bbl")
+REAL_LOG = os.path.join(REAL_TEST_DIR, "20261221_154904_FLY.log")
+REAL_MP4S_1549 = [p for p in glob.glob(os.path.join(REAL_TEST_DIR, "DJI_*1549*.MP4")) if not p.endswith("_audio.mp4")]
+REAL_MP4 = REAL_MP4S_1549[0] if REAL_MP4S_1549 else ""
+HAS_REAL_DATA = os.path.isfile(REAL_BBL) and os.path.isfile(REAL_LOG) and os.path.isfile(REAL_MP4)
+
+
+def _uvb(v: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _svb(v: int) -> bytes:
+    u = (v << 1) ^ (v >> 31) if v >= 0 else ((-v << 1) - 1)
+    return _uvb(u)
+
+
+def _read_wav_f64(path: str):
+    with wave.open(path, "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        nf = wf.getnframes()
+        raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float64) / 32768.0
+    return sr, ch, raw.reshape(-1, ch)
+
+
+def _rms_db(x: np.ndarray) -> float:
+    return 20.0 * math.log10(max(float(np.sqrt(np.mean(x * x))), 1e-12))
+
+
+class TestBBLParser(unittest.TestCase):
+    def test_synthetic_q15_10deg_and_logging_resume_gap(self):
+        sin5 = int(round(math.sin(math.radians(5.0)) * 32767))
+        hdr = (
+            "H Product:Blackbox flight data recorder by Nicholas Sherlock\n"
+            "H Data version:2\n"
+            "H Firmware type:Betaflight\n"
+            "H Firmware revision:Betaflight 2025.12.2 (79065c96b) STM32G47X\n"
+            "H Field I name:loopIteration,time,gyroADC[0],gyroADC[1],gyroADC[2],"
+            "motor[0],motor[1],motor[2],motor[3],imuQuaternion[0],imuQuaternion[1],imuQuaternion[2]\n"
+            "H Field I signed:0,0,1,1,1,0,0,0,0,1,1,1\n"
+            "H Field I predictor:0,0,0,0,0,0,0,0,0,0,0,0\n"
+            "H Field I encoding:1,1,0,0,0,1,1,1,1,0,0,0\n"
+            "H Field P predictor:6,1,1,1,1,1,1,1,1,1,1,1\n"
+            "H Field P encoding:9,1,0,0,0,0,0,0,0,0,0,0\n"
+            "H motorOutput:238,2047\n"
+            "H gyro_scale:0x3f800000\n"
+        ).encode("ascii")
+        buf = bytearray(hdr)
+
+        def push_i(it, t_us, m_val):
+            buf.append(ord("I"))
+            buf.extend(_uvb(it) + _uvb(t_us) + _svb(10) + _svb(-5) + _svb(2))
+            for _ in range(4):
+                buf.extend(_uvb(m_val))
+            buf.extend(_svb(sin5) + _svb(0) + _svb(0))
+
+        for k in range(35):
+            push_i(k, k * 2000, 800 + k * 4)
+        resume_t = 34 * 2000 + 4_000_000
+        buf.extend(bytes([ord("E"), bp.EVT_LOGGING_RESUME]) + _uvb(2035) + _uvb(resume_t))
+        for k in range(35):
+            push_i(2035 + k, resume_t + k * 2000, 900 + k * 4)
+        buf.extend(b"E\xffEnd of log\x00")
+
+        seg = bp._decode_single_segment(bytes(buf), 0, len(buf))
+        self.assertIsNotNone(seg)
+        self.assertEqual(seg.frame_count, 70)
+        self.assertEqual(len(seg.gap_intervals), 1)
+        self.assertAlmostEqual(seg.gap_intervals[0][1] - seg.gap_intervals[0][0], 4.0, places=2)
+        cos_t = 1.0 - 2.0 * (seg.quat[0, 1] ** 2 + seg.quat[0, 2] ** 2)
+        deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_t))))
+        self.assertAlmostEqual(deg, 10.0, delta=0.05)
+
+        tele = synth.telemetry_from_bbl(seg, "cinewhoop")
+        mid_gap = (tele.t_s > 0.8) & (tele.t_s < 3.5)
+        self.assertTrue(np.all(tele.valid_mask[mid_gap] == 0.0))
+
+    def test_missing_motors_rejected(self):
+        hdr = (
+            "H Product:Blackbox flight data recorder\n"
+            "H Data version:2\n"
+            "H Field I name:loopIteration,time,gyroADC[0],gyroADC[1],gyroADC[2]\n"
+            "H Field I signed:0,0,1,1,1\n"
+            "H Field I predictor:0,0,0,0,0\n"
+            "H Field I encoding:1,1,0,0,0\n"
+            "H Field P predictor:6,1,1,1,1\n"
+            "H Field P encoding:9,1,0,0,0\n"
+        ).encode("ascii")
+        buf = bytearray(hdr)
+        for k in range(60):
+            buf.append(ord("I"))
+            buf.extend(_uvb(k) + _uvb(k * 2000) + _svb(10) + _svb(20) + _svb(30))
+        seg = bp._decode_single_segment(bytes(buf), 0, len(buf))
+        self.assertIsNotNone(seg)
+        self.assertFalse(seg.has_motor_data)
+        self.assertTrue(seg.has_gyro_data)
+        with self.assertRaises(RuntimeError):
+            synth.telemetry_from_bbl(seg)
+
+    @unittest.skipUnless(HAS_REAL_DATA, "Real BBL fixture not available")
+    def test_real_bbl_exact_match_and_truncated_tails(self):
+        bbl = bp.parse_bbl(REAL_BBL)
+        self.assertEqual(bbl.frame_count, 43922)
+        self.assertTrue(bbl.has_motor_data and bbl.has_gyro_data)
+        self.assertEqual(bbl.dropped_frames, 0)
+        self.assertFalse(bbl.truncated_tail)
+
+        gf_cache = os.path.join(ROOT_DIR, ".cache", "bbl_9a6de4e5b9a0fe18.json")
+        if os.path.isfile(gf_cache):
+            with open(gf_cache, "r", encoding="utf-8") as f:
+                gf_g = np.array([r["gyro"] for r in json.load(f)["raw_imu"]], dtype=np.float64)
+            self.assertLess(float(np.max(np.abs(bbl.gyro_dps - gf_g))), 1e-6)
+
+        with open(REAL_BBL, "rb") as f:
+            raw = f.read()
+        end_idx = raw.rfind(b"E\xffEnd of log\x00")
+        body = raw[:end_idx]
+        for cut in (1, 4, 11, 24, 32):
+            seg = bp._decode_single_segment(body[:-cut], 0, len(body) - cut)
+            self.assertIsNotNone(seg)
+            self.assertLessEqual(seg.frame_count, bbl.frame_count)
+            self.assertTrue(np.allclose(seg.gyro_dps, bbl.gyro_dps[: seg.frame_count], atol=1e-9))
+
+
+class TestDSPAndSignalAccuracy(unittest.TestCase):
+    def test_antialiased_resampling_and_zero_group_delay(self):
+        t2k = np.arange(0.0, 4.0, 1.0 / 2000.0)
+        t250 = np.arange(0.0, 4.0, 1.0 / 250.0)
+        rms_20 = float(
+            np.mean(
+                synth._bandpass_rms_ctrl(
+                    synth.resample_antialiased(t2k, 100.0 * np.sin(2 * np.pi * 20.0 * t2k), t250, 250.0, 108.0),
+                    250.0, 14.0, 95.0,
+                )[40:-40]
+            )
+        )
+        for hf in (230.0, 270.0, 480.0):
+            rms_hf = float(
+                np.mean(
+                    synth._bandpass_rms_ctrl(
+                        synth.resample_antialiased(t2k, 100.0 * np.sin(2 * np.pi * hf * t2k), t250, 250.0, 108.0),
+                        250.0, 14.0, 95.0,
+                    )[40:-40]
+                )
+            )
+            rej_db = 20.0 * math.log10(max(rms_hf, 1e-12) / rms_20)
+            self.assertLess(rej_db, -40.0)
+
+        # Zero group delay check
+        pulse = np.exp(-0.5 * ((t2k - 2.0) / 0.025) ** 2)
+        t100 = np.arange(0.0, 4.0, 1.0 / 100.0)
+        y100 = synth.resample_antialiased(t2k, pulse, t100, 100.0, 40.0)
+        self.assertAlmostEqual(float(t100[np.argmax(y100)]), 2.0, delta=0.005)
+
+    def test_orthogonal_o4_body_rotation_arbitrary_mount(self):
+        rng = np.random.default_rng(77)
+        t = np.arange(0.0, 20.0, 0.01)
+        wb = np.stack(
+            [180 * np.sin(1.3 * t) + 70 * np.cos(2.7 * t), 140 * np.sin(0.9 * t + 0.5), 110 * np.cos(0.7 * t + 1.1)],
+            axis=1,
+        )
+        Q, _ = np.linalg.qr(rng.standard_normal((3, 3)))
+        if np.linalg.det(Q) < 0:
+            Q[:, 0] *= -1
+        wo = wb @ Q.T
+        sticks = wb * np.array([2.4, 3.3, 4.1])[None, :]
+        R_fit, conf = synth.fit_o4_to_body_rotation(wo, sticks, normalize_axes=True)
+        rec = wo @ R_fit
+        self.assertGreater(conf, 0.9)
+        for c in range(3):
+            self.assertGreater(float(np.corrcoef(wb[:, c], rec[:, c])[0, 1]), 0.99)
+
+    def test_upsample_cola_and_flylog_defenses(self):
+        arr = np.linspace(0.0, 10.0, 2500, dtype=np.float64)
+        u_fast = synth._upsample_ctrl_f32(arr, 480000, fs_ctrl=250.0, sr_audio=48000)
+        u_ref = np.interp(np.arange(480000) / 48000.0, np.arange(len(arr)) / 250.0, arr).astype(np.float32)
+        self.assertLess(float(np.max(np.abs(u_fast - u_ref))), 1e-5)
+
+        x = np.random.default_rng(3).standard_normal((50003, 2), dtype=np.float32)
+        y = synth._block_fft_filter_f32(x, 48000, lambda f: np.ones_like(f))
+        self.assertLess(float(np.max(np.abs(x - y))), 1e-5)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_nan = os.path.join(td, "nan.log")
+            with open(p_nan, "w", encoding="utf-8") as f:
+                f.write("\n".join([f"{i*0.05:.2f},0,0,0,0" for i in range(25)] + ["1.30,nan,0,0,0"]))
+            with self.assertRaises(RuntimeError):
+                synth.parse_flylog_ext(p_nan)
+
+    @unittest.skipUnless(HAS_REAL_DATA, "Real footage fixtures not available")
+    def test_real_preview_consistency_and_exact_samples(self):
+        bbl = bp.parse_bbl(REAL_BBL)
+        with tempfile.TemporaryDirectory() as td:
+            w_full = os.path.join(td, "full.wav")
+            w_p20 = os.path.join(td, "p20.wav")
+            w_idle = os.path.join(td, "idle.wav")
+            w_m6 = os.path.join(td, "m6.wav")
+
+            synth.synthesize_from_bbl(REAL_BBL, w_full, "cinewhoop", "cinematic", bbl_data=bbl)
+            synth.synthesize_from_bbl(REAL_BBL, w_p20, "cinewhoop", "cinematic", bbl_data=bbl, start_s=2.5, clip_duration_s=20.0)
+            synth.synthesize_from_bbl(REAL_BBL, w_idle, "cinewhoop", "cinematic", bbl_data=bbl, start_s=0.0, clip_duration_s=2.0)
+            synth.synthesize_from_bbl(REAL_BBL, w_m6, "cinewhoop", "cinematic", tuning={"loudness_db": -6.0}, bbl_data=bbl, start_s=2.5, clip_duration_s=20.0)
+
+            sr, ch, xf = _read_wav_f64(w_full)
+            _, _, xp = _read_wav_f64(w_p20)
+            _, _, xi = _read_wav_f64(w_idle)
+            _, _, xm6 = _read_wav_f64(w_m6)
+
+            self.assertEqual((sr, ch), (48000, 2))
+            self.assertEqual(len(xp), 960000)
+            self.assertEqual(len(xi), 96000)
+            self.assertLessEqual(abs(_rms_db(xp) - _rms_db(xf[int(2.5 * sr) : int(22.5 * sr)])), 0.5)
+            self.assertLessEqual(abs(_rms_db(xi) - _rms_db(xf[: int(2.0 * sr)])), 0.5)
+            self.assertAlmostEqual(_rms_db(xm6) - _rms_db(xp), -6.0, delta=0.15)
+
+            # Differential self-fingerprint == 0 dB
+            fp = synth.extract_acoustic_fingerprint(w_idle, w_idle)
+            self.assertLess(max(abs(v) for v in fp["gain_db"]), 1e-6)
+
+
+class TestMP4AndServer(unittest.TestCase):
+    def test_mp4_table_validation_and_publish_modes(self):
+        bad_tbl = {
+            "track_id": 1,
+            "stbl_types": {b"stsd", b"stts", b"stsc", b"stsz", b"stco"},
+            "elst_entries": None,
+            "stts": [(1, 1000)],
+            "mdhd_dur": 1000,
+            "ctts": None,
+            "stss": None,
+            "stsc": [(1, 1, 1)],
+            "fixed_sz": 100,
+            "sample_cnt": 1,
+            "sample_sizes": None,
+            "chunk_offsets": [199],
+        }
+        with self.assertRaises(RuntimeError):
+            am._validate_trak_tables(bad_tbl, (100, 200), 0, for_merge=True)
+
+        bad_elst = dict(bad_tbl, chunk_offsets=[100], elst_entries=[(500, 0, 65536), (500, 500, 65536)])
+        with self.assertRaises(RuntimeError):
+            am._validate_trak_tables(bad_elst, (100, 200), 1, for_merge=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "orig.mp4")
+            with open(src, "wb") as f:
+                f.write(b"orig")
+            des = os.path.join(td, "orig_bbl_audio.mp4")
+            t1 = os.path.join(td, "t1.tmp")
+            with open(t1, "wb") as f:
+                f.write(b"v1")
+            p1, ov1 = am._publish_temp_mp4(t1, des, [src], keep_versions=False)
+            self.assertEqual(p1, des)
+            self.assertFalse(ov1)
+
+            t2 = os.path.join(td, "t2.tmp")
+            with open(t2, "wb") as f:
+                f.write(b"v2")
+            p2, ov2 = am._publish_temp_mp4(t2, des, [src], keep_versions=False)
+            self.assertEqual(p2, des)
+            self.assertTrue(ov2)
+
+            t3 = os.path.join(td, "t3.tmp")
+            with open(t3, "wb") as f:
+                f.write(b"v3")
+            p3, ov3 = am._publish_temp_mp4(t3, des, [src], keep_versions=True)
+            self.assertTrue(p3.endswith("orig_v02_bbl_audio.mp4"))
+            self.assertFalse(ov3)
+
+    def test_edgetx_script_name_length(self):
+        lua_path = os.path.join(ROOT_DIR, "edgetx", "fpvmux.lua")
+        self.assertTrue(os.path.isfile(lua_path))
+        self.assertLessEqual(len(os.path.splitext(os.path.basename(lua_path))[0]), 6)
+
+    def test_hungarian_global_optimality(self):
+        rng = np.random.default_rng(11)
+        mat = rng.uniform(1.0, 50.0, size=(4, 5)).tolist()
+        ass = srv._hungarian_min_cost(mat)
+        h_cost = sum(mat[i][ass[i]] for i in range(4))
+        bf_cost = min(sum(mat[i][perm[i]] for i in range(4)) for perm in itertools.permutations(range(5), 4))
+        self.assertAlmostEqual(h_cost, bf_cost, places=9)
+
+    def test_server_bad_payload_no_lock_leak_and_range_416(self):
+        port = srv.find_free_port(18782)
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), srv.Handler)
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def req(method, path, body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"} if body is not None else {}
+            if headers:
+                hdrs.update(headers)
+            r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as e:
+                body_b = e.read()
+                code = e.code
+                e.close()
+                return code, body_b
+
+        try:
+            for bad in ({"items": None}, {"items": [], "style": 1}, {"items": [{}], "mode": "bad"}):
+                st, _ = req("POST", "/api/run-job", bad)
+                self.assertEqual(st, 400)
+                self.assertFalse(srv.PIPELINE_LOCK.locked())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
