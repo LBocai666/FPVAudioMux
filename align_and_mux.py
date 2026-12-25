@@ -443,8 +443,14 @@ def _load_o4_omega_sequence(
         return t_parts[0], w_parts[0], offset_s
     t_all = np.concatenate(t_parts)
     w_all = np.concatenate(w_parts, axis=0)
-    # Guarantee strictly increasing timestamps across segment seam for np.interp
-    keep = np.concatenate(([True], np.diff(t_all) > 1e-9))
+    # Guarantee strictly increasing finite timestamps across segment seams (handles non-monotonic dips)
+    keep = np.zeros(len(t_all), dtype=bool)
+    last_t = -math.inf
+    for idx_t in range(len(t_all)):
+        tv = float(t_all[idx_t])
+        if math.isfinite(tv) and tv > last_t + 1e-9:
+            keep[idx_t] = True
+            last_t = tv
     return t_all[keep], w_all[keep], offset_s
 
 
@@ -525,6 +531,8 @@ def align_bbl_to_o4(
     if bbl_data is None:
         emit(f"正在原生解码飞控黑匣子 {os.path.basename(bbl_path)}...")
         bbl_data = parse_bbl(bbl_path)
+    if not getattr(bbl_data, "has_gyro_data", True):
+        raise RuntimeError("黑匣子 .bbl 文件不包含三轴陀螺仪字段（gyroADC/gyroUnfilt），无法进行 3D 自动对齐")
     if bbl_data.frame_count < 50:
         raise RuntimeError("黑匣子 .bbl 文件中没有有效陀螺仪帧（可能是未开启录制开关的 6KB 空日志）")
     t_bbl = bbl_data.t_s
@@ -536,6 +544,10 @@ def align_bbl_to_o4(
     grid_bbl = np.arange(0.0, t_bbl[-1], dt)
     wo = _smooth3(np.stack([np.interp(grid_o4, t_o4, w_o4[:, c]) for c in range(3)], axis=1), 9)
     wb = _smooth3(np.stack([np.interp(grid_bbl, t_bbl, g_bbl[:, c]) for c in range(3)], axis=1), 9)
+    gap_intervals = getattr(bbl_data, "gap_intervals", None) or []
+    if gap_intervals:
+        for gs, ge in gap_intervals:
+            wb[(grid_bbl > gs) & (grid_bbl < ge)] = 0.0
 
     max_search = _compute_max_search_s(float(t_o4[-1]), float(t_bbl[-1]))
     # Stage 1: rotation-invariant magnitude correlation for coarse offset
@@ -1017,13 +1029,59 @@ def _extract_audio_trak_and_duration(alac_mp4_path: str) -> Tuple[bytes, int, in
     return audio_mdat_bytes, amdat[1], amdat[3], audio_trak_bytes, audio_dur_s
 
 
+def _parse_tkhd_track_id(payload: bytes) -> int:
+    if len(payload) < 20:
+        raise RuntimeError("MP4 tkhd 原子长度异常")
+    ver = payload[0]
+    if ver == 0:
+        if len(payload) < 24:
+            raise RuntimeError("MP4 tkhd (v0) 原子被截断")
+        return struct.unpack_from(">I", payload, 12)[0]
+    if ver == 1:
+        if len(payload) < 36:
+            raise RuntimeError("MP4 tkhd (v1) 原子被截断")
+        return struct.unpack_from(">I", payload, 20)[0]
+    raise RuntimeError(f"不支持的 tkhd 版本: {ver}")
+
+
+def _parse_elst_entries(payload: bytes) -> Tuple[int, List[Tuple[int, int, int]]]:
+    if len(payload) < 8:
+        raise RuntimeError("MP4 elst 原子长度异常")
+    ver = payload[0]
+    cnt = struct.unpack_from(">I", payload, 4)[0]
+    entry_sz = 20 if ver == 1 else (12 if ver == 0 else -1)
+    if entry_sz < 0:
+        raise RuntimeError(f"不支持的 elst 版本: {ver}")
+    if len(payload) < 8 + cnt * entry_sz:
+        raise RuntimeError("MP4 elst 原子被截断")
+    entries: List[Tuple[int, int, int]] = []
+    fmt = ">Qqi" if ver == 1 else ">Iii"
+    for i in range(cnt):
+        entries.append(struct.unpack_from(fmt, payload, 8 + i * entry_sz))
+    return ver, entries
+
+
 def _extract_trak_tables(trak_bytes: bytes) -> Dict:
-    """Parse key metadata and sample tables from a single MP4 trak box."""
+    """Parse key metadata, edit list, track ID, and sample tables from a single MP4 trak box."""
     trak_top = _read_atoms_buf(trak_bytes, 0, len(trak_bytes), strict=True)
     if len(trak_top) != 1 or trak_top[0][0] != b"trak":
         raise RuntimeError("无效的 trak 盒结构")
     _, tpos, tsz, thdr = trak_top[0]
-    mdia = _find_atom_buf(trak_bytes, tpos + thdr, tpos + tsz, b"mdia", strict=True)
+    trak_s, trak_e = tpos + thdr, tpos + tsz
+    tkhd = _find_atom_buf(trak_bytes, trak_s, trak_e, b"tkhd", strict=True)
+    if not tkhd:
+        raise RuntimeError("trak 缺少 tkhd 盒子")
+    track_id = _parse_tkhd_track_id(trak_bytes[tkhd[0] + tkhd[2] : tkhd[0] + tkhd[1]])
+
+    elst_entries = None
+    elst_ver = None
+    edts = _find_atom_buf(trak_bytes, trak_s, trak_e, b"edts", strict=True)
+    if edts:
+        elst = _find_atom_buf(trak_bytes, edts[0] + edts[2], edts[0] + edts[1], b"elst", strict=True)
+        if elst:
+            elst_ver, elst_entries = _parse_elst_entries(trak_bytes[elst[0] + elst[2] : elst[0] + elst[1]])
+
+    mdia = _find_atom_buf(trak_bytes, trak_s, trak_e, b"mdia", strict=True)
     if not mdia:
         raise RuntimeError("trak 缺少 mdia 盒子")
     mdia_s, mdia_e = mdia[0] + mdia[2], mdia[0] + mdia[1]
@@ -1047,7 +1105,11 @@ def _extract_trak_tables(trak_bytes: bytes) -> Dict:
 
     # stts
     pl = stbl_children[b"stts"]
+    if len(pl) < 8:
+        raise RuntimeError("stts 表长度异常")
     cnt = struct.unpack_from(">I", pl, 4)[0]
+    if len(pl) < 8 + cnt * 8:
+        raise RuntimeError("stts 表被截断")
     stts = [struct.unpack_from(">II", pl, 8 + i * 8) for i in range(cnt)]
 
     # ctts (optional)
@@ -1055,8 +1117,14 @@ def _extract_trak_tables(trak_bytes: bytes) -> Dict:
     ctts_ver = 0
     if b"ctts" in stbl_children:
         pl = stbl_children[b"ctts"]
+        if len(pl) < 8:
+            raise RuntimeError("ctts 表长度异常")
         ctts_ver = pl[0]
+        if ctts_ver not in (0, 1):
+            raise RuntimeError(f"不支持的 ctts 版本: {ctts_ver}")
         cnt = struct.unpack_from(">I", pl, 4)[0]
+        if len(pl) < 8 + cnt * 8:
+            raise RuntimeError("ctts 表被截断")
         fmt = ">Ii" if ctts_ver == 1 else ">II"
         ctts = [struct.unpack_from(fmt, pl, 8 + i * 8) for i in range(cnt)]
 
@@ -1064,18 +1132,30 @@ def _extract_trak_tables(trak_bytes: bytes) -> Dict:
     stss = None
     if b"stss" in stbl_children:
         pl = stbl_children[b"stss"]
+        if len(pl) < 8:
+            raise RuntimeError("stss 表长度异常")
         cnt = struct.unpack_from(">I", pl, 4)[0]
+        if len(pl) < 8 + cnt * 4:
+            raise RuntimeError("stss 表被截断")
         stss = list(struct.unpack_from(f">{cnt}I", pl, 8))
 
     # stsc
     pl = stbl_children[b"stsc"]
+    if len(pl) < 8:
+        raise RuntimeError("stsc 表长度异常")
     cnt = struct.unpack_from(">I", pl, 4)[0]
+    if len(pl) < 8 + cnt * 12:
+        raise RuntimeError("stsc 表被截断")
     stsc = [struct.unpack_from(">III", pl, 8 + i * 12) for i in range(cnt)]
 
     # stsz
     pl = stbl_children[b"stsz"]
+    if len(pl) < 12:
+        raise RuntimeError("stsz 表长度异常")
     fixed_sz, sample_cnt = struct.unpack_from(">II", pl, 4)
     if fixed_sz == 0:
+        if len(pl) < 12 + sample_cnt * 4:
+            raise RuntimeError("stsz 样本大小表被截断")
         sample_sizes = list(struct.unpack_from(f">{sample_cnt}I", pl, 12))
     else:
         sample_sizes = None
@@ -1083,17 +1163,29 @@ def _extract_trak_tables(trak_bytes: bytes) -> Dict:
     # stco or co64
     if b"stco" in stbl_children:
         pl = stbl_children[b"stco"]
+        if len(pl) < 8:
+            raise RuntimeError("stco 表长度异常")
         cnt = struct.unpack_from(">I", pl, 4)[0]
+        if len(pl) < 8 + cnt * 4:
+            raise RuntimeError("stco 表被截断")
         chunk_offsets = list(struct.unpack_from(f">{cnt}I", pl, 8))
     elif b"co64" in stbl_children:
         pl = stbl_children[b"co64"]
+        if len(pl) < 8:
+            raise RuntimeError("co64 表长度异常")
         cnt = struct.unpack_from(">I", pl, 4)[0]
+        if len(pl) < 8 + cnt * 8:
+            raise RuntimeError("co64 表被截断")
         chunk_offsets = list(struct.unpack_from(f">{cnt}Q", pl, 8))
     else:
         raise RuntimeError("stbl 缺少 stco/co64 块偏移表")
 
     return {
         "trak_bytes": trak_bytes,
+        "track_id": track_id,
+        "elst_ver": elst_ver,
+        "elst_entries": elst_entries,
+        "stbl_types": set(stbl_children.keys()),
         "hdlr_type": hdlr_type,
         "mdhd_ts": mdhd_ts,
         "mdhd_dur": mdhd_dur,
@@ -1108,6 +1200,169 @@ def _extract_trak_tables(trak_bytes: bytes) -> Dict:
         "sample_sizes": sample_sizes,
         "chunk_offsets": chunk_offsets,
     }
+
+
+_UNSUPPORTED_MERGE_STBL_ATOMS = {b"sbgp", b"sgpd", b"stdp", b"padb", b"sdtp", b"subs", b"saiz", b"saio", b"cslg"}
+
+
+def _validate_trak_tables(
+    tbl: Dict,
+    mdat_range: Optional[Tuple[int, int]],
+    seg_idx: int,
+    for_merge: bool = True,
+) -> None:
+    """Validate internal consistency of sample tables, chunk byte bounds, and edit lists before writing."""
+    tag = f"第 {seg_idx + 1} 段轨道 (track_id={tbl['track_id']})"
+    sample_cnt = tbl["sample_cnt"]
+    chunk_offsets = tbl["chunk_offsets"]
+    n_chunks = len(chunk_offsets)
+
+    if for_merge:
+        bad_atoms = tbl["stbl_types"] & _UNSUPPORTED_MERGE_STBL_ATOMS
+        if bad_atoms:
+            names = ", ".join(sorted(a.decode("latin1", "replace") for a in bad_atoms))
+            raise RuntimeError(f"{tag} 包含暂不支持直接合并的逐样本附加表 ({names})，中止合并")
+
+    # Validate edit list independently for every segment
+    elst = tbl.get("elst_entries")
+    if elst is not None:
+        if len(elst) != 1:
+            raise RuntimeError(f"{tag} 包含多条目 elst 编辑表 (cnt={len(elst)})，不支持直接合并")
+        seg_dur, media_time, rate = elst[0]
+        if for_merge and (media_time != 0 or rate != 0x00010000):
+            raise RuntimeError(
+                f"{tag} 包含特殊时间轴偏移或变速 elst (media_time={media_time}, rate={rate})，不支持直接合并"
+            )
+
+    # stts count and duration consistency
+    stts_cnt = sum(c for c, _ in tbl["stts"])
+    if stts_cnt != sample_cnt:
+        raise RuntimeError(f"{tag} stts 样本数 ({stts_cnt}) 与 stsz ({sample_cnt}) 不一致")
+    stts_dur = sum(c * d for c, d in tbl["stts"])
+    if sample_cnt > 0 and tbl["mdhd_dur"] > 0:
+        max_delta = max((d for _, d in tbl["stts"]), default=0)
+        if abs(stts_dur - tbl["mdhd_dur"]) > max(2, max_delta):
+            raise RuntimeError(
+                f"{tag} stts 累计时长 ({stts_dur}) 与 mdhd 时长 ({tbl['mdhd_dur']}) 严重不一致"
+            )
+
+    # ctts count
+    if tbl["ctts"] is not None:
+        ctts_cnt = sum(c for c, _ in tbl["ctts"])
+        if ctts_cnt != sample_cnt:
+            raise RuntimeError(f"{tag} ctts 样本数 ({ctts_cnt}) 与 stsz ({sample_cnt}) 不一致")
+
+    # stss keyframe indices
+    if tbl["stss"] is not None:
+        for kf in tbl["stss"]:
+            if kf < 1 or kf > sample_cnt:
+                raise RuntimeError(f"{tag} stss 关键帧索引越界 ({kf} not in [1, {sample_cnt}])")
+
+    # stsc structure + full chunk byte range validation inside mdat
+    if sample_cnt == 0:
+        return
+    stsc = tbl["stsc"]
+    if not stsc or n_chunks == 0:
+        raise RuntimeError(f"{tag} stsc 或 chunk 偏移表为空")
+    if stsc[0][0] != 1:
+        raise RuntimeError(f"{tag} stsc 首条 first_chunk 应为 1（实际为 {stsc[0][0]}）")
+
+    prev_fc = 0
+    for fc, spc, sdi in stsc:
+        if fc <= prev_fc or fc > n_chunks:
+            raise RuntimeError(f"{tag} stsc first_chunk 非严格递增或越界 ({fc}, chunks={n_chunks})")
+        if spc == 0 or sdi == 0:
+            raise RuntimeError(f"{tag} stsc 包含无效项 (spc={spc}, sdi={sdi})")
+        prev_fc = fc
+
+    # Map every chunk -> sample count & exact byte length
+    fixed_sz = tbl["fixed_sz"]
+    sample_sizes = tbl["sample_sizes"]
+    sample_cursor = 0
+    for ei, (fc, spc, _) in enumerate(stsc):
+        next_fc = stsc[ei + 1][0] if ei + 1 < len(stsc) else (n_chunks + 1)
+        for ci in range(fc - 1, next_fc - 1):
+            if sample_cursor + spc > sample_cnt:
+                raise RuntimeError(f"{tag} stsc 展开的样本总数超出 stsz ({sample_cnt})")
+            if fixed_sz > 0:
+                chunk_bytes = fixed_sz * spc
+            else:
+                chunk_bytes = sum(sample_sizes[sample_cursor : sample_cursor + spc])
+            sample_cursor += spc
+            if mdat_range is not None:
+                m_start, m_end = mdat_range
+                off = chunk_offsets[ci]
+                if off < m_start or off + chunk_bytes > m_end:
+                    raise RuntimeError(
+                        f"{tag} chunk #{ci+1} 越出 mdat 边界 ([{off}, {off + chunk_bytes}) not in [{m_start}, {m_end}))"
+                    )
+
+    if sample_cursor != sample_cnt:
+        raise RuntimeError(f"{tag} stsc 展开样本总数 ({sample_cursor}) 与 stsz ({sample_cnt}) 不一致")
+
+
+def _assert_not_overwriting_sources(src_paths: Sequence[str], out_path: str) -> None:
+    out_real = os.path.normcase(os.path.realpath(os.path.abspath(out_path)))
+    out_exists = os.path.exists(out_path)
+    for p in src_paths:
+        src_real = os.path.normcase(os.path.realpath(os.path.abspath(p)))
+        if src_real == out_real:
+            raise RuntimeError("禁止覆盖原始视频文件，输出路径必须与原文件不同")
+        if out_exists and os.path.exists(p):
+            try:
+                if os.path.samefile(p, out_path):
+                    raise RuntimeError("禁止覆盖原始视频文件（检测到同文件别名/链接）")
+            except OSError:
+                pass
+
+
+def _next_versioned_mp4_path(desired_path: str, start_ver: int = 2) -> str:
+    folder = os.path.dirname(os.path.abspath(desired_path))
+    fname = os.path.basename(desired_path)
+    stem, ext = os.path.splitext(fname)
+    # Preserve standard suffix structure: stem_v02_bbl_audio.mp4
+    for suffix in ("_bbl_audio", "_log_audio", "_wav_audio", "_audio"):
+        if stem.lower().endswith(suffix):
+            base_stem = stem[: -len(suffix)]
+            tail_suffix = stem[-len(suffix) :]
+            for v in range(start_ver, 1000):
+                cand = os.path.join(folder, f"{base_stem}_v{v:02d}{tail_suffix}{ext}")
+                if not os.path.exists(cand):
+                    return cand
+            break
+    for v in range(start_ver, 1000):
+        cand = os.path.join(folder, f"{stem}_v{v:02d}{ext}")
+        if not os.path.exists(cand):
+            return cand
+    raise RuntimeError(f"无法为输出文件分配可用版本号: {desired_path}")
+
+
+def _publish_temp_mp4(tmp_out: str, desired_out: str, src_paths: Sequence[str], keep_versions: bool) -> Tuple[str, bool]:
+    """
+    Publish exclusive temp MP4 to final path atomically.
+    Returns (final_out_path, overwrote_existing).
+    """
+    if not keep_versions:
+        _assert_not_overwriting_sources(src_paths, desired_out)
+        existed = os.path.exists(desired_out)
+        os.replace(tmp_out, desired_out)
+        return desired_out, existed
+
+    # keep_versions=True: never overwrite existing file; use os.rename (fails on Windows if target exists)
+    cand = desired_out
+    ver = 2
+    while True:
+        _assert_not_overwriting_sources(src_paths, cand)
+        if os.path.exists(cand):
+            cand = _next_versioned_mp4_path(desired_out, start_ver=ver)
+            ver += 1
+            continue
+        try:
+            os.rename(tmp_out, cand)
+            return cand, False
+        except FileExistsError:
+            cand = _next_versioned_mp4_path(desired_out, start_ver=ver)
+            ver += 1
 
 
 def _merge_trak_boxes(
@@ -1176,6 +1431,7 @@ def _merge_trak_boxes(
     sample_acc = 0
     chunk_acc = 0
     for seg_i, t in enumerate(seg_tables):
+        _validate_trak_tables(t, mdat_ranges[seg_i], seg_i, for_merge=True)
         if merged_stss is not None:
             merged_stss.extend([s + sample_acc for s in t["stss"]])
 
@@ -1186,12 +1442,7 @@ def _merge_trak_boxes(
             merged_stsc.append((fc_new, spc, sdi))
 
         delta = chunk_deltas[seg_i]
-        m_start, m_end = mdat_ranges[seg_i]
         for off in t["chunk_offsets"]:
-            if not (m_start <= off < m_end):
-                raise RuntimeError(
-                    f"第 {seg_i+1} 段存在指向 mdat 之外的 chunk 偏移 ({off} not in [{m_start}, {m_end}))，中止合并"
-                )
             merged_offsets.append(off + delta)
 
         sample_acc += t["sample_cnt"]
@@ -1280,6 +1531,7 @@ def merge_and_inject_alac_into_dji_mp4(
     alac_mp4_path: Optional[str],
     out_mp4_path: str,
     progress_cb: Optional[Callable[[float], None]] = None,
+    keep_versions: bool = False,
 ) -> Dict:
     """
     Single-pass bit-exact MP4 box-level merger + lossless ALAC injector for 1 or more DJI O3/O4 split MP4s.
@@ -1287,13 +1539,12 @@ def merge_and_inject_alac_into_dji_mp4(
     while preserving 100% of original video bitstreams, djmd/dbgi gyro tracks, and udta/meta calibration atoms.
     """
     paths = _normalize_mp4_paths(orig_mp4_paths)
-    out_abs = os.path.abspath(out_mp4_path).lower()
-    for p in paths:
-        if os.path.abspath(p).lower() == out_abs:
-            raise RuntimeError("禁止覆盖原始视频文件，输出路径必须与原文件不同")
+    _assert_not_overwriting_sources(paths, out_mp4_path)
 
     if len(paths) == 1 and alac_mp4_path is not None:
-        return inject_alac_into_dji_mp4(paths[0], alac_mp4_path, out_mp4_path, progress_cb=progress_cb)
+        return inject_alac_into_dji_mp4(
+            paths[0], alac_mp4_path, out_mp4_path, progress_cb=progress_cb, keep_versions=keep_versions
+        )
 
     # Parse every segment's top layout and full moov strictly
     seg_infos = []
@@ -1369,15 +1620,16 @@ def merge_and_inject_alac_into_dji_mp4(
     patched_audio_trak = None
     new_track_id = None
     old_next_id = mvhd0_parsed["next_track_id"]
+    max_existing_tid = max((t["track_id"] for t in seg_traks_list[0]), default=0)
     if alac_mp4_path is not None:
         audio_mdat_bytes, amdat_pos, _, audio_trak_bytes, audio_dur_s = _extract_audio_trak_and_duration(alac_mp4_path)
         audio_offset_delta = cur_out_pos - amdat_pos
         new_tkhd_dur = int(round(audio_dur_s * base_ts))
-        new_track_id = max(old_next_id, len(merged_traks) + 1)
+        new_track_id = max(old_next_id, max_existing_tid + 1, len(merged_traks) + 1)
         patched_audio_trak = _patch_trak_box(audio_trak_bytes, new_track_id, audio_offset_delta, new_tkhd_dur)
         next_track_id_out = new_track_id + 1
     else:
-        next_track_id_out = old_next_id
+        next_track_id_out = max(old_next_id, max_existing_tid + 1)
 
     new_mvhd_pl = _patch_mvhd_payload(mvhd0_pl, max_trak_dur_mvhd, next_track_id_out)
 
@@ -1410,8 +1662,10 @@ def merge_and_inject_alac_into_dji_mp4(
 
     new_moov = _pack_box(b"moov", bytes(new_moov_body))
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
-    tmp_out = out_mp4_path + ".tmp"
+    out_dir = os.path.dirname(os.path.abspath(out_mp4_path))
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(dir=out_dir, prefix=".fpvmux_", suffix=".tmp")
+    os.close(fd)
     total_copy_bytes = sum(clen for _, _, clen in copy_plan)
     copied = 0
     chunk_sz = 8 * 1024 * 1024
@@ -1435,7 +1689,7 @@ def merge_and_inject_alac_into_dji_mp4(
             if audio_mdat_bytes:
                 fout.write(audio_mdat_bytes)
             fout.write(new_moov)
-        os.replace(tmp_out, out_mp4_path)
+        final_out, overwrote = _publish_temp_mp4(tmp_out, out_mp4_path, paths, keep_versions=keep_versions)
         if progress_cb:
             progress_cb(1.0)
     except Exception:
@@ -1447,8 +1701,9 @@ def merge_and_inject_alac_into_dji_mp4(
         raise
 
     return {
-        "output_path": out_mp4_path,
-        "output_size": os.path.getsize(out_mp4_path),
+        "output_path": final_out,
+        "overwrote_existing": overwrote,
+        "output_size": os.path.getsize(final_out),
         "orig_size": sum(os.path.getsize(p) for p in paths),
         "segment_count": len(paths),
         "audio_track_id": new_track_id,
@@ -1461,13 +1716,13 @@ def inject_alac_into_dji_mp4(
     alac_mp4_path: str,
     out_mp4_path: str,
     progress_cb: Optional[Callable[[float], None]] = None,
+    keep_versions: bool = False,
 ) -> Dict:
     """
     Bit-exact box-level injection of ALAC lossless audio track into original DJI O3/O4 MP4.
     Preserves 100% original video mdat, djmd/dbgi gyro streams, and udta/meta camera calibration atoms.
     """
-    if os.path.abspath(orig_mp4_path).lower() == os.path.abspath(out_mp4_path).lower():
-        raise RuntimeError("禁止覆盖原始视频文件，输出路径必须与原文件不同")
+    _assert_not_overwriting_sources([orig_mp4_path], out_mp4_path)
 
     info = read_mp4_mvhd(orig_mp4_path)
     if not info["moov_at_end"]:
@@ -1482,6 +1737,9 @@ def inject_alac_into_dji_mp4(
     if len(orig_moov) != moov_size:
         raise RuntimeError("原片 MP4 的 moov 盒子读取不完整（文件可能被截断）")
 
+    mdats = [b for b in info["top_boxes"] if b[0] == "mdat"]
+    mdat_range = (mdats[0][1] + mdats[0][3], mdats[0][1] + mdats[0][2]) if len(mdats) == 1 else None
+
     audio_mdat_bytes, amdat_pos, _, audio_trak_bytes, audio_dur_s = _extract_audio_trak_and_duration(alac_mp4_path)
     offset_delta = moov_pos - amdat_pos
 
@@ -1489,11 +1747,20 @@ def inject_alac_into_dji_mp4(
     mvhd_entry = next((c for c in orig_moov_children if c[0] == b"mvhd"), None)
     if not mvhd_entry:
         raise RuntimeError("原片 MP4 缺少 mvhd 原子")
+
+    # Validate existing tracks and determine safe audio track ID
+    existing_tids: List[int] = []
+    for typ, pos, size, _ in orig_moov_children:
+        if typ == b"trak":
+            tbl = _extract_trak_tables(orig_moov[pos : pos + size])
+            _validate_trak_tables(tbl, mdat_range, 0, for_merge=False)
+            existing_tids.append(tbl["track_id"])
+
     mvhd_pl_orig = orig_moov[mvhd_entry[1] + mvhd_entry[3] : mvhd_entry[1] + mvhd_entry[2]]
     mvhd_parsed = _parse_mvhd_payload(mvhd_pl_orig)
     orig_ts = mvhd_parsed["timescale"]
     new_tkhd_dur = int(round(audio_dur_s * orig_ts))
-    new_track_id = max(mvhd_parsed["next_track_id"], 4)
+    new_track_id = max(mvhd_parsed["next_track_id"], max(existing_tids, default=0) + 1, 4)
     mvhd_pl = _patch_mvhd_payload(mvhd_pl_orig, None, new_track_id + 1)
 
     patched_audio_trak = _patch_trak_box(audio_trak_bytes, new_track_id, offset_delta, new_tkhd_dur)
@@ -1513,8 +1780,10 @@ def inject_alac_into_dji_mp4(
 
     new_moov = _pack_box(b"moov", bytes(new_moov_body))
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_mp4_path)), exist_ok=True)
-    tmp_out = out_mp4_path + ".tmp"
+    out_dir = os.path.dirname(os.path.abspath(out_mp4_path))
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(dir=out_dir, prefix=".fpvmux_", suffix=".tmp")
+    os.close(fd)
     copied = 0
     chunk_sz = 8 * 1024 * 1024
     try:
@@ -1533,7 +1802,7 @@ def inject_alac_into_dji_mp4(
                 raise IOError("原片读取不完整（文件可能被截断或存储设备异常断开）")
             fout.write(audio_mdat_bytes)
             fout.write(new_moov)
-        os.replace(tmp_out, out_mp4_path)
+        final_out, overwrote = _publish_temp_mp4(tmp_out, out_mp4_path, [orig_mp4_path], keep_versions=keep_versions)
         if progress_cb:
             progress_cb(1.0)
     except Exception:
@@ -1545,8 +1814,9 @@ def inject_alac_into_dji_mp4(
         raise
 
     return {
-        "output_path": out_mp4_path,
-        "output_size": os.path.getsize(out_mp4_path),
+        "output_path": final_out,
+        "overwrote_existing": overwrote,
+        "output_size": os.path.getsize(final_out),
         "orig_size": os.path.getsize(orig_mp4_path),
         "segment_count": 1,
         "audio_track_id": new_track_id,
@@ -1562,6 +1832,7 @@ def mux_aligned_audio(
     log_cb: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float], None]] = None,
     min_coverage_ratio: float = 0.5,
+    keep_versions: bool = False,
 ) -> Dict:
     """High-level helper: slice audio at offset_s, encode lossless ALAC, and box-merge/inject into 1 or more DJI MP4s."""
     def emit(msg: str):
@@ -1587,9 +1858,15 @@ def mux_aligned_audio(
             emit(
                 f"正在执行 {len(mp4_paths)} 段大疆原片盒级无损合并与注音（一次直出 >4GB，原视频与 djmd 陀螺仪逐字节保留）..."
             )
-            res = merge_and_inject_alac_into_dji_mp4(mp4_paths, alac_mp4, out_mp4_path, progress_cb=progress_cb)
+            res = merge_and_inject_alac_into_dji_mp4(
+                mp4_paths, alac_mp4, out_mp4_path, progress_cb=progress_cb, keep_versions=keep_versions
+            )
         else:
             emit("正在执行 MP4 盒级无损注音（原视频与大疆陀螺仪逐字节零损保留）...")
-            res = inject_alac_into_dji_mp4(mp4_paths[0], alac_mp4, out_mp4_path, progress_cb=progress_cb)
-        emit(f"合并完成 -> {os.path.basename(out_mp4_path)} ({res['output_size']/1048576:.1f} MB)")
+            res = inject_alac_into_dji_mp4(
+                mp4_paths[0], alac_mp4, out_mp4_path, progress_cb=progress_cb, keep_versions=keep_versions
+            )
+        actual_name = os.path.basename(res["output_path"])
+        ov_tag = "（已覆盖同名旧成片）" if res.get("overwrote_existing") else ""
+        emit(f"合并完成 -> {actual_name} ({res['output_size']/1048576:.1f} MB){ov_tag}")
         return res

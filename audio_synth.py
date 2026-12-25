@@ -396,6 +396,34 @@ class FlightTelemetry:
     o4_fused: bool = False
     trim_lead_s: float = 0.0
     trim_dur_s: Optional[float] = None
+    valid_mask: Optional[np.ndarray] = None  # (M,) float64 [0,1], 0 inside recording pause gaps
+    gap_intervals: Optional[List[Tuple[float, float]]] = None
+
+
+MAX_SYNTH_DURATION_S = 1800.0  # 30 min guard against corrupted timestamp OOM
+MAX_FLYLOG_COLS = 32
+
+
+def _build_valid_mask_for_gaps(
+    t_abs: np.ndarray,
+    gap_intervals: Optional[List[Tuple[float, float]]],
+    fade_s: float = 0.04,
+) -> np.ndarray:
+    mask = np.ones(len(t_abs), dtype=np.float64)
+    if not gap_intervals:
+        return mask
+    for gs, ge in gap_intervals:
+        if ge - gs <= 0.15:
+            continue
+        inner = (t_abs > gs + fade_s) & (t_abs < ge - fade_s)
+        mask[inner] = 0.0
+        left = (t_abs >= gs) & (t_abs <= gs + fade_s)
+        if np.any(left):
+            mask[left] = np.minimum(mask[left], np.clip(1.0 - (t_abs[left] - gs) / max(fade_s, 1e-4), 0.0, 1.0))
+        right = (t_abs >= ge - fade_s) & (t_abs <= ge)
+        if np.any(right):
+            mask[right] = np.minimum(mask[right], np.clip((t_abs[right] - (ge - fade_s)) / max(fade_s, 1e-4), 0.0, 1.0))
+    return mask
 
 
 def _smooth_1d(x: np.ndarray, win_samples: int) -> np.ndarray:
@@ -486,7 +514,21 @@ def telemetry_from_bbl(
     clip_duration_s: Optional[float] = None,
 ) -> FlightTelemetry:
     cfg = DRONE_PRESETS.get(preset, DRONE_PRESETS["cinewhoop"])
+    has_motors = getattr(bbl_data, "has_motor_data", True)
+    has_valid_rpm = getattr(bbl_data, "has_valid_rpm", False)
+    if not has_motors and not has_valid_rpm:
+        raise RuntimeError(
+            "黑匣子 .bbl 缺少四路电机字段（motor[0..3]）且无有效 eRPM 数据，无法合成真实飞行音效"
+        )
+    if has_motors and not has_valid_rpm and len(bbl_data.motor_norm) >= 50:
+        if float(np.max(bbl_data.motor_norm)) <= 1e-5 and float(np.ptp(bbl_data.motor_raw)) <= 1e-5:
+            raise RuntimeError(
+                "黑匣子四路电机数据全程恒定为零，疑似未解锁或字段记录异常，已中止以避免生成虚假怠速声"
+            )
+
     full_dur = float(bbl_data.duration_s)
+    if not math.isfinite(full_dur) or full_dur <= 0.25 or full_dur > MAX_SYNTH_DURATION_S:
+        raise RuntimeError(f"黑匣子有效时长异常 ({full_dur:.2f}s)，超出安全合成范围 (0.25–{MAX_SYNTH_DURATION_S:.0f}s)")
     buf_start, buf_end, trim_lead, exact_dur = _compute_window_slice(
         full_dur, start_s, clip_duration_s, max_duration_s
     )
@@ -496,12 +538,34 @@ def telemetry_from_bbl(
     if len(t_abs) < 25:
         raise RuntimeError("黑匣子有效时长过短，无法合成音频")
 
+    valid_mask = _build_valid_mask_for_gaps(t_abs, getattr(bbl_data, "gap_intervals", None))
+
     m_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.motor_norm[:, c]) for c in range(4)], axis=1)
     g_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.gyro_dps[:, c]) for c in range(3)], axis=1)
+    m_raw *= valid_mask[:, None]
+    g_raw *= valid_mask[:, None]
 
+    # Per-motor validated eRPM with smooth fallback to motor-command model on dropouts/spikes
     rpm_mech = None
-    if bbl_data.erpm is not None:
-        rpm_mech = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.erpm[:, c]) for c in range(4)], axis=1)
+    if bbl_data.erpm is not None and has_valid_rpm:
+        rpm_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.erpm[:, c]) for c in range(4)], axis=1)
+        rpm_model = cfg["rpm_idle"] + (cfg["rpm_max"] - cfg["rpm_idle"]) * np.power(
+            np.clip(m_raw, 0.0, 1.0), cfg["rpm_curve"]
+        )
+        rpm_blended = np.empty_like(rpm_raw)
+        for c in range(4):
+            rc = rpm_raw[:, c]
+            dr = np.abs(np.gradient(rc, 1.0 / fs_ctrl))
+            ok_c = (
+                np.isfinite(rc)
+                & (rc >= max(400.0, cfg["rpm_idle"] * 0.35))
+                & (rc <= cfg["rpm_max"] * 2.2)
+                & (dr <= 180_000.0)
+            ).astype(np.float64)
+            # Smooth confidence over ~80ms to avoid clicks during brief telemetry dropouts
+            conf_c = _smooth_1d(ok_c, max(3, int(round(0.08 * fs_ctrl))))
+            rpm_blended[:, c] = conf_c * np.clip(rc, 0.0, cfg["rpm_max"] * 2.2) + (1.0 - conf_c) * rpm_model[:, c]
+        rpm_mech = rpm_blended
 
     m_smooth = _asymmetric_smooth(m_raw, fs_ctrl, cfg["motor_tau_up"], cfg["motor_tau_down"])
 
@@ -539,8 +603,11 @@ def telemetry_from_bbl(
     tilt_proxy = np.zeros_like(t_abs)
     if bbl_data.quat is not None:
         q = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.quat[:, c]) for c in range(4)], axis=1)
+        q_norm = np.linalg.norm(q, axis=1, keepdims=True)
+        q = q / np.maximum(q_norm, 1e-9)
         cos_tilt = np.clip(1.0 - 2.0 * (q[:, 1] ** 2 + q[:, 2] ** 2), -1.0, 1.0)
-        tilt_proxy = np.clip(np.sqrt(np.maximum(0.0, 1.0 - cos_tilt * cos_tilt)), 0.0, 1.0)
+        tilt_w = 1.0 if getattr(bbl_data, "quat_scale_confident", True) else 0.35
+        tilt_proxy = np.clip(np.sqrt(np.maximum(0.0, 1.0 - cos_tilt * cos_tilt)), 0.0, 1.0) * tilt_w
     g_mag = np.linalg.norm(g_raw, axis=1)
     air_raw = (
         0.52 * np.mean(m_smooth, axis=1)
@@ -556,14 +623,16 @@ def telemetry_from_bbl(
         motor_norm=m_smooth,
         rpm_mech=rpm_mech,
         gyro_dps=g_raw,
-        propwash=propwash,
-        punch=punch,
-        airflow=airflow,
+        propwash=propwash * valid_mask,
+        punch=punch * valid_mask,
+        airflow=airflow * valid_mask,
         vbat_scale=vbat_scale,
         source_kind="bbl",
         o4_fused=False,
         trim_lead_s=trim_lead,
         trim_dur_s=exact_dur if (trim_lead > 0.0 or exact_dur < buf_dur - 1e-3) else None,
+        valid_mask=valid_mask,
+        gap_intervals=list(getattr(bbl_data, "gap_intervals", []) or []),
     )
 
 
@@ -580,10 +649,16 @@ def parse_flylog_ext(log_path: str) -> Dict:
                 if "columns:" in low:
                     cpart = s.split(":", 1)[1].strip()
                     col_names = [c.strip().lower() for c in cpart.split(",") if c.strip()]
+                    if len(col_names) > MAX_FLYLOG_COLS:
+                        raise RuntimeError(f"遥控器 .log 表头列数异常 ({len(col_names)} > {MAX_FLYLOG_COLS})")
+                    if len(col_names) < 5 or col_names[:5] != ["t", "thr", "yaw", "pitch", "roll"]:
+                        raise RuntimeError(f"遥控器 .log 表头核心列不匹配（期望 t,thr,yaw,pitch,roll，实际 {col_names[:5]}）")
                 continue
             parts = s.split(",")
             if len(parts) < 5:
                 continue
+            if len(parts) > MAX_FLYLOG_COLS:
+                raise RuntimeError(f"遥控器 .log 行列数异常 ({len(parts)} > {MAX_FLYLOG_COLS})")
             vals: List[float] = []
             valid_core = True
             for idx, p in enumerate(parts):
@@ -595,12 +670,18 @@ def parse_flylog_ext(log_path: str) -> Dict:
                     vals.append(float("nan"))
                 else:
                     try:
-                        vals.append(float(ps))
+                        fv = float(ps)
                     except ValueError:
                         if idx < 5:
                             valid_core = False
                             break
                         vals.append(float("nan"))
+                        continue
+                    if not math.isfinite(fv):
+                        if idx < 5:
+                            raise RuntimeError("遥控器 .log 核心列包含 NaN/Inf 非有限数值，请检查日志是否损坏")
+                        fv = float("nan")
+                    vals.append(fv)
             if valid_core:
                 rows.append(vals)
 
@@ -610,18 +691,29 @@ def parse_flylog_ext(log_path: str) -> Dict:
     max_cols = max(len(r) for r in rows)
     padded = [r + [float("nan")] * (max_cols - len(r)) for r in rows]
     arr = np.array(padded, dtype=np.float64)
+    if not np.all(np.isfinite(arr[:, :5])):
+        raise RuntimeError("遥控器 .log 核心数据存在 NaN/Inf，已拒绝处理")
+
     t = arr[:, 0]
     dt = np.diff(t)
     if np.any(dt < 0):
         raise RuntimeError("遥控器 .log 时间列出现倒退或重置（非单调递增），请检查日志文件是否损坏")
     if np.any(dt == 0):
-        keep = np.concatenate(([True], dt > 0))
+        keep = np.zeros(len(t), dtype=bool)
+        last_t = -math.inf
+        for i_t in range(len(t)):
+            if t[i_t] > last_t:
+                keep[i_t] = True
+                last_t = float(t[i_t])
         arr = arr[keep]
         t = arr[:, 0]
     if len(t) < 20 or not np.all(np.diff(t) > 0):
         raise RuntimeError("遥控器 .log 有效递增时间点过少或格式异常")
 
     t = t - t[0]
+    total_dur = float(t[-1])
+    if not math.isfinite(total_dur) or total_dur <= 0.25 or total_dur > MAX_SYNTH_DURATION_S:
+        raise RuntimeError(f"遥控器 .log 时长异常 ({total_dur:.2f}s)，超出安全合成范围 (0.25–{MAX_SYNTH_DURATION_S:.0f}s)")
     res: Dict = {
         "t_s": t,
         "sticks": arr[:, 1:5],
@@ -1399,10 +1491,10 @@ def synthesize_telemetry_to_wav(
     for m_idx in range(4):
         m_ctrl = np.clip(tele.motor_norm[:, m_idx], 0.0, 1.0)
         if tele.rpm_mech is not None:
-            rpm_c = np.maximum(rpm_idle * 0.65, tele.rpm_mech[:, m_idx] * pitch_scale)
+            # Real eRPM already contains per-motor speed variance; keep only subtle micro-detune
+            rpm_c = np.maximum(rpm_idle * 0.65, tele.rpm_mech[:, m_idx] * pitch_scale) * (1.0 + 0.15 * detune[m_idx])
         else:
-            rpm_c = (rpm_idle + (rpm_max - rpm_idle) * np.power(m_ctrl, rpm_curve)) * tele.vbat_scale
-        rpm_c = rpm_c * (1.0 + detune[m_idx])
+            rpm_c = (rpm_idle + (rpm_max - rpm_idle) * np.power(m_ctrl, rpm_curve)) * tele.vbat_scale * (1.0 + detune[m_idx])
         motor_bpf_ctrl[:, m_idx] = rpm_c * blades / 60.0
 
         amp_base_c = amp_floor + (1.0 - amp_floor) * np.power(m_ctrl, amp_exp) + punch_amp_w * tele.punch
@@ -1521,6 +1613,10 @@ def synthesize_telemetry_to_wav(
         stereo = np.stack([stereo_L + refl_L, stereo_R + refl_R], axis=1)
     else:
         stereo = np.stack([stereo_L, stereo_R], axis=1)
+
+    if tele.valid_mask is not None and np.any(tele.valid_mask < 0.999):
+        vm_s = _upsample_ctrl_f32(tele.valid_mask, n_samples)
+        stereo *= vm_s[:, None]
 
     # -----------------------------------------------------------------------
     # Layer 6: Throttle-Breathing Master Chain + Exact Window Trim

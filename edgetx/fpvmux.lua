@@ -1,6 +1,6 @@
 --[[
   FPV Audio Mux — Universal Open-Source EdgeTX Flight Audio Telemetry Logger
-  File: /SCRIPTS/FUNCTIONS/fpvmux_log.lua
+  File: /SCRIPTS/FUNCTIONS/fpvmux.lua  (<= 6 chars required by EdgeTX Function Scripts)
 
   Compatibility:
     - EdgeTX 2.8+ / 2.9 / 2.10 / 2.11+ (both B&W LCD and ColorLCD radios)
@@ -8,17 +8,20 @@
       stick sources ("thr", "rud", "ele", "ail") instead of hard-coded ch1..ch4.
     - Auto-detects optional telemetry sensors (RxBt/Cell, Curr, FM) — never
       errors when a sensor is absent or on non-telemetry receivers.
+    - Note: the `fm` column comes from EdgeTX `getFlightMode()` (radio model
+      flight mode index), NOT Betaflight flight controller ANGLE/ACRO mode.
     - Buffered SD writes (~33 Hz / 30 ms) to minimize SD card wear & stutter.
 
   How to install (on any EdgeTX radio):
-    1. Copy this file to SD card: /SCRIPTS/FUNCTIONS/fpvmux_log.lua
+    1. Copy this file to SD card: /SCRIPTS/FUNCTIONS/fpvmux.lua
     2. In Model -> Special Functions, add a row:
          Switch: ON (or your ARM switch directly if ARM_SOURCE = nil below)
          Action: Lua Script
-         Param:  fpvmux_log
+         Param:  fpvmux
          Enable: [x]
     3. Logs are saved automatically under /LOGS/YYYYMMDD_HHMMSS_FPV.log
-       whenever armed, and closed cleanly upon disarm.
+       (auto-suffixed _01, _02 on same-second restarts) whenever armed,
+       and closed cleanly upon disarm.
 
   License: MIT (part of FPV Audio Mux)
 ]]
@@ -138,10 +141,18 @@ local function closeLog()
   bufCount = 0
 end
 
-local function openNewLog(nowTick)
-  local dt = getDateTime()
-  local fname = string.format(
-    "/LOGS/%04d%02d%02d_%02d%02d%02d_FPV.log",
+local function fileExists(path)
+  local probe = io.open(path, "r")
+  if probe then
+    io.close(probe)
+    return true
+  end
+  return false
+end
+
+local function pickUniqueLogPath(dt)
+  local base = string.format(
+    "/LOGS/%04d%02d%02d_%02d%02d%02d",
     dt.year or 2026,
     dt.mon or 1,
     dt.day or 1,
@@ -149,6 +160,25 @@ local function openNewLog(nowTick)
     dt.min or 0,
     dt.sec or 0
   )
+  local cand = base .. "_FPV.log"
+  if not fileExists(cand) then
+    return cand
+  end
+  for seq = 1, 99 do
+    cand = string.format("%s_%02d_FPV.log", base, seq)
+    if not fileExists(cand) then
+      return cand
+    end
+  end
+  return nil
+end
+
+local function openNewLog(nowTick)
+  local dt = getDateTime()
+  local fname = pickUniqueLogPath(dt)
+  if not fname then
+    return false
+  end
   local f = io.open(fname, "w")
   if not f then
     return false
