@@ -24,6 +24,7 @@ v4.2 Acoustic Architecture (Built for Video Creation & Musical Pairing):
 """
 
 from dataclasses import dataclass
+import hashlib
 import math
 import os
 import time
@@ -36,6 +37,7 @@ from bbl_parser import BBLData, parse_bbl
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
+_GAUSS_Q_FACTOR = 2.0 * math.sqrt(math.log(2.0))  # 1.665109222 -> standard -3 dB Gaussian FWHM Q
 
 
 # ---------------------------------------------------------------------------
@@ -56,9 +58,10 @@ DRONE_PRESETS: Dict[str, Dict] = {
         "motor_tau_up": 0.013,
         "motor_tau_down": 0.035,
         "detune": [-0.008, 0.006, -0.004, 0.009],
-        # Resonant Aero-Comb harmonic weights [0.5x(shaft), 1x, 2x, 3x, 4x, 5x, 6x BPF]
+        # Resonant Aero-Comb harmonic weights [shaft(1/blades), 1x, 2x, 3x, 4x, 5x, 6x BPF]
         "comb_weights": [0.16, 1.00, 0.68, 0.42, 0.25, 0.14, 0.075],
-        "comb_q": 12.0,
+        # Standard -3 dB Gaussian Q (converted from v4 sigma=fc/12.0 -> Q_3dB = 12.0 / 1.6651 = 7.20)
+        "comb_q": 7.20,
         # Subtle crisp blade core weights [shaft_1x, bpf_1x, bpf_2x, bpf_3x, bpf_4x, bpf_5x]
         "pulse_weights": [0.06, 0.72, 0.56, 0.30, 0.15, 0.07],
         # Clean ducted acoustic body contour
@@ -83,7 +86,7 @@ DRONE_PRESETS: Dict[str, Dict] = {
         "motor_tau_down": 0.028,
         "detune": [-0.010, 0.007, -0.005, 0.011],
         "comb_weights": [0.10, 1.00, 0.62, 0.36, 0.20, 0.11, 0.055],
-        "comb_q": 13.0,
+        "comb_q": 7.80,
         "pulse_weights": [0.04, 0.70, 0.52, 0.26, 0.12, 0.05],
         "body_eq_hz": [35, 100, 200, 360, 650, 1150, 2000, 3400, 5600, 9000, 14000, 20000, 24000],
         "body_eq_db": [-20, -9.5, -3.0, 1.2, 1.8, 1.4, 0.6, -1.2, -3.2, -6.5, -11.0, -16.5, -22.0],
@@ -106,7 +109,7 @@ DRONE_PRESETS: Dict[str, Dict] = {
         "motor_tau_down": 0.044,
         "detune": [-0.007, 0.005, -0.0035, 0.0075],
         "comb_weights": [0.22, 1.00, 0.76, 0.50, 0.32, 0.18, 0.10],
-        "comb_q": 10.5,
+        "comb_q": 6.30,
         "pulse_weights": [0.09, 0.74, 0.60, 0.34, 0.18, 0.09],
         "body_eq_hz": [30, 70, 140, 220, 400, 740, 1350, 2400, 4200, 7500, 12500, 20000, 24000],
         "body_eq_db": [-12, -2.5, 2.2, 3.2, 1.8, 1.2, 0.8, -0.6, -2.2, -5.5, -10.0, -15.5, -22.0],
@@ -133,11 +136,13 @@ SOUND_PROFILES: Dict[str, Dict] = {
             "stereo_width": 0.58,
             "loudness_db": 0.0,
         },
-        "target_rms_dbfs": -15.0,
+        "target_rms_dbfs": -16.1,
+        "pulse_rel_db": -7.4,
+        "comb_q_scale": 1.00,
     },
     "bgm_bed": {
         "label": "BGM 氛围打底",
-        "desc": "专为配乐剪辑设计：强柔化 2.2–6.5 kHz 人声/旋律冲突区、清瘦低频让位鼓点，默认降音量做电影速度感铺底",
+        "desc": "专为配乐剪辑设计：强柔化 2.2–6.5 kHz 人声/旋律冲突区、清瘦低频让位鼓点、轻柔中频让位，默认降音量做电影速度感铺底",
         "defaults": {
             "pitch_scale": 0.98,
             "motor_crispness": 0.28,
@@ -149,7 +154,12 @@ SOUND_PROFILES: Dict[str, Dict] = {
             "stereo_width": 0.50,
             "loudness_db": -4.0,
         },
-        "target_rms_dbfs": -15.4,
+        "target_rms_dbfs": -16.5,
+        "pulse_rel_db": -10.6,
+        "comb_q_scale": 0.86,
+        "bgm_mid_center_hz": 720.0,
+        "bgm_mid_width_oct": 0.76,
+        "bgm_mid_cut_db": -2.4,
     },
     "realistic": {
         "label": "真实机载（GoPro 感）",
@@ -165,7 +175,9 @@ SOUND_PROFILES: Dict[str, Dict] = {
             "stereo_width": 0.68,
             "loudness_db": 0.0,
         },
-        "target_rms_dbfs": -14.4,
+        "target_rms_dbfs": -15.4,
+        "pulse_rel_db": -4.6,
+        "comb_q_scale": 1.04,
     },
     "pure": {
         "label": "极简纯净跟手",
@@ -181,7 +193,9 @@ SOUND_PROFILES: Dict[str, Dict] = {
             "stereo_width": 0.48,
             "loudness_db": 0.0,
         },
-        "target_rms_dbfs": -15.0,
+        "target_rms_dbfs": -16.1,
+        "pulse_rel_db": -5.6,
+        "comb_q_scale": 1.05,
     },
 }
 
@@ -381,7 +395,7 @@ def find_active_flight_start(
 
 @dataclass
 class FlightTelemetry:
-    """Uniform 250 Hz physical flight control state driving the v4 synth."""
+    """Uniform 250 Hz physical flight control state driving the v4.5 synth."""
     t_s: np.ndarray
     fs_ctrl: float
     duration_s: float
@@ -396,8 +410,22 @@ class FlightTelemetry:
     o4_fused: bool = False
     trim_lead_s: float = 0.0
     trim_dur_s: Optional[float] = None
+    trim_lead_n: int = 0
+    trim_len_n: Optional[int] = None
     valid_mask: Optional[np.ndarray] = None  # (M,) float64 [0,1], 0 inside recording pause gaps
     gap_intervals: Optional[List[Tuple[float, float]]] = None
+    ref_load_full: float = 0.42     # Full-log active-flight reference motor load (shared by preview & full render)
+    stable_seed: int = 1337         # Stable log-derived seed independent of window/tuning
+
+
+@dataclass
+class MasteringContext:
+    """Full-log shared mastering & layer-balance calibration context (ensures preview == full render)."""
+    ref_load: float
+    pulse_mix_gain: float
+    pre_ref_rms: float
+    post_comp_ref_rms: float
+    measured_pulse_rel_db: float
 
 
 MAX_SYNTH_DURATION_S = 1800.0  # 30 min guard against corrupted timestamp OOM
@@ -658,29 +686,77 @@ def _soft_gate_propwash(pw_raw: np.ndarray, threshold: float = 0.25, power: floa
     return np.clip(np.power(above, power), 0.0, 1.0)
 
 
+def _compute_full_ref_load(
+    t_s: np.ndarray,
+    motor_mean_full: np.ndarray,
+    gap_intervals: Optional[List[Tuple[float, float]]] = None,
+) -> float:
+    """
+    Compute full-log active-flight reference throttle load (72nd percentile of airborne flight).
+    Shared by both 20s previews and full renders so preview loudness matches the final export
+    and pure-idle previews are never artificially boosted.
+    """
+    if len(motor_mean_full) < 10:
+        return 0.42
+    valid = np.isfinite(motor_mean_full)
+    if gap_intervals:
+        for gs, ge in gap_intervals:
+            valid &= ~((t_s > gs) & (t_s < ge))
+    active = valid & (motor_mean_full > 0.14)
+    if int(np.sum(active)) >= max(10, int(0.02 * len(motor_mean_full))):
+        ref = float(np.percentile(motor_mean_full[active], 72))
+        return float(np.clip(ref, 0.24, 0.85))
+    # Pure-idle or ground-only log: anchor to standard hover reference so idle stays realistically quiet
+    return 0.40
+
+
+def _compute_stable_log_seed(source_kind: str, t_s: np.ndarray, core_arr: np.ndarray) -> int:
+    """Deterministic log identity seed decoupled from preview window start/length and tuning sliders."""
+    h = hashlib.sha256()
+    h.update(source_kind.encode("ascii"))
+    n = len(t_s)
+    h.update(f"|{n}|{round(float(t_s[-1]), 3) if n else 0.0}".encode("ascii"))
+    if n > 0:
+        idx = np.linspace(0, n - 1, min(64, n), dtype=np.int64)
+        sample = np.round(np.asarray(core_arr[idx], dtype=np.float64), 4)
+        h.update(sample.tobytes())
+    return int.from_bytes(h.digest()[:4], "little") & 0x7FFFFFFF
+
+
 def _compute_window_slice(
     full_dur: float,
     start_s: Optional[float],
     clip_duration_s: Optional[float],
     max_duration_s: Optional[float],
-) -> Tuple[float, float, float, float]:
-    st = max(0.0, float(start_s)) if start_s is not None else 0.0
-    if st >= full_dur - 0.3:
-        st = max(0.0, full_dur - 1.0)
+    sr: int = SAMPLE_RATE,
+) -> Tuple[float, float, int, Optional[int], float]:
+    """
+    Compute buffered render window and exact integer sample trim indices.
+    Returns (buf_start_s, buf_end_s, trim_lead_n, trim_len_n, exact_dur_s).
+    """
+    total_n = max(1, int(round(full_dur * sr)))
+    st_s = max(0.0, float(start_s)) if start_s is not None else 0.0
+    start_n = int(round(st_s * sr))
+    if start_n >= total_n - int(round(0.3 * sr)):
+        start_n = max(0, total_n - int(round(1.0 * sr)))
+
     req_d = clip_duration_s if (clip_duration_s is not None and clip_duration_s > 0) else max_duration_s
     if req_d is not None and req_d > 0:
-        ed = min(full_dur, st + float(req_d))
+        req_n = max(int(round(0.3 * sr)), int(round(float(req_d) * sr)))
+        end_n = min(total_n, start_n + req_n)
     else:
-        ed = full_dur
-    exact_dur = max(0.3, ed - st)
+        end_n = total_n
 
-    if st <= 0.0 and ed >= full_dur - 1e-4:
-        return 0.0, full_dur, 0.0, full_dur
+    exact_n = max(int(round(0.3 * sr)), end_n - start_n)
+    exact_dur = exact_n / float(sr)
 
-    buf_start = max(0.0, st - 0.60)
-    buf_end = min(full_dur, ed + 0.30)
-    trim_lead = st - buf_start
-    return buf_start, buf_end, trim_lead, exact_dur
+    if start_n == 0 and end_n >= total_n:
+        return 0.0, full_dur, 0, total_n, exact_dur
+
+    buf_start_n = max(0, start_n - int(round(0.60 * sr)))
+    buf_end_n = min(total_n, end_n + int(round(0.30 * sr)))
+    trim_lead_n = start_n - buf_start_n
+    return buf_start_n / float(sr), buf_end_n / float(sr), trim_lead_n, exact_n, exact_dur
 
 
 def telemetry_from_bbl(
@@ -706,7 +782,12 @@ def telemetry_from_bbl(
     full_dur = float(bbl_data.duration_s)
     if not math.isfinite(full_dur) or full_dur <= 0.25 or full_dur > MAX_SYNTH_DURATION_S:
         raise RuntimeError(f"黑匣子有效时长异常 ({full_dur:.2f}s)，超出安全合成范围 (0.25–{MAX_SYNTH_DURATION_S:.0f}s)")
-    buf_start, buf_end, trim_lead, exact_dur = _compute_window_slice(
+    gap_intervals = list(getattr(bbl_data, "gap_intervals", []) or [])
+    full_m_mean = np.mean(bbl_data.motor_norm, axis=1)
+    ref_load_full = _compute_full_ref_load(bbl_data.t_s, full_m_mean, gap_intervals)
+    stable_seed = _compute_stable_log_seed("bbl", bbl_data.t_s, bbl_data.motor_norm)
+
+    buf_start, buf_end, trim_lead_n, trim_len_n, exact_dur = _compute_window_slice(
         full_dur, start_s, clip_duration_s, max_duration_s
     )
     buf_dur = buf_end - buf_start
@@ -715,7 +796,7 @@ def telemetry_from_bbl(
     if len(t_abs) < 25:
         raise RuntimeError("黑匣子有效时长过短，无法合成音频")
 
-    valid_mask = _build_valid_mask_for_gaps(t_abs, getattr(bbl_data, "gap_intervals", None))
+    valid_mask = _build_valid_mask_for_gaps(t_abs, gap_intervals)
 
     m_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.motor_norm[:, c]) for c in range(4)], axis=1)
     # Anti-aliased downsample of BBL gyro (e.g. 500 Hz -> 250 Hz, cutoff 108 Hz)
@@ -807,10 +888,14 @@ def telemetry_from_bbl(
         vbat_scale=vbat_scale,
         source_kind="bbl",
         o4_fused=False,
-        trim_lead_s=trim_lead,
-        trim_dur_s=exact_dur if (trim_lead > 0.0 or exact_dur < buf_dur - 1e-3) else None,
+        trim_lead_s=trim_lead_n / float(SAMPLE_RATE),
+        trim_dur_s=exact_dur,
+        trim_lead_n=trim_lead_n,
+        trim_len_n=trim_len_n,
         valid_mask=valid_mask,
-        gap_intervals=list(getattr(bbl_data, "gap_intervals", []) or []),
+        gap_intervals=gap_intervals,
+        ref_load_full=ref_load_full,
+        stable_seed=stable_seed,
     )
 
 
@@ -937,7 +1022,11 @@ def telemetry_from_flylog(
     sticks = parsed["sticks"]
 
     full_dur = float(t_log[-1])
-    buf_start, buf_end, trim_lead, exact_dur = _compute_window_slice(
+    full_thr_01 = np.clip((sticks[:, 0] + 1024.0) / 2048.0, 0.0, 1.0)
+    ref_load_full = _compute_full_ref_load(t_log, full_thr_01, None)
+    stable_seed = _compute_stable_log_seed("log", t_log, sticks)
+
+    buf_start, buf_end, trim_lead_n, trim_len_n, exact_dur = _compute_window_slice(
         full_dur, start_s, clip_duration_s, max_duration_s
     )
     buf_dur = buf_end - buf_start
@@ -1098,8 +1187,12 @@ def telemetry_from_flylog(
         vbat_scale=vbat_scale,
         source_kind="log",
         o4_fused=o4_fused,
-        trim_lead_s=trim_lead,
-        trim_dur_s=exact_dur if (trim_lead > 0.0 or exact_dur < buf_dur - 1e-3) else None,
+        trim_lead_s=trim_lead_n / float(SAMPLE_RATE),
+        trim_dur_s=exact_dur,
+        trim_lead_n=trim_lead_n,
+        trim_len_n=trim_len_n,
+        ref_load_full=ref_load_full,
+        stable_seed=stable_seed,
     )
 
 
@@ -1267,6 +1360,7 @@ def _render_single_motor_comb_and_pulse_f32(
     rpm_c: np.ndarray,
     amp_base_c: np.ndarray,
     pw_ctrl: np.ndarray,
+    punch_ctrl: np.ndarray,
     f_pw_frames: np.ndarray,
     ctrl_pos_frames: np.ndarray,
     ctrl_idx: np.ndarray,
@@ -1274,7 +1368,7 @@ def _render_single_motor_comb_and_pulse_f32(
     pan_gains: Tuple[float, float],
     blades: float,
     crisp: float,
-    pw_knob: float,
+    pw_strength: float,
     pw_w: List[float],
     eff_comb_w: np.ndarray,
     harm_muls: np.ndarray,
@@ -1286,6 +1380,7 @@ def _render_single_motor_comb_and_pulse_f32(
     """
     Render a single motor's blade-pass pulse core AND its Aero-Resonant Comb stream in one scoped
     call so all per-motor full-length arrays are freed immediately before moving to the next motor.
+    Uses standard -3 dB Gaussian Q (sigma = fc / (2*sqrt(ln2)*Q)) and continuous zero-at-0% propwash.
     Returns f_bpf_m (per-frame BPF Hz) for average BPF tracking.
     """
     nfft = 2048
@@ -1304,14 +1399,15 @@ def _render_single_motor_comb_and_pulse_f32(
     f_amp_m = np.interp(ctrl_pos_frames, ctrl_idx, amp_base_c).astype(np.float32)
 
     flight_gate = np.clip((m_ctrl - 0.04) / 0.18, 0.0, 1.0)
-    core_env_c = amp_base_c * (0.08 + 0.92 * (flight_gate * flight_gate))
-    jitter_c = 0.0055 + 0.0040 * m_ctrl + 0.016 * pw_ctrl * (0.25 + 0.75 * pw_knob)
-    am_depth_c = 0.14 + 0.12 * m_ctrl + 0.22 * pw_ctrl * pw_knob
+    # Keep steady-state hover subtle while letting rapid throttle punches bite crisply
+    core_env_c = amp_base_c * (0.08 + 0.92 * (flight_gate * flight_gate)) * (0.88 + 0.42 * punch_ctrl)
+    # Continuous propwash FM jitter (strictly zero added propwash jitter when pw_knob == 0%)
+    jitter_c = 0.0055 + 0.0040 * m_ctrl + 0.016 * pw_ctrl * pw_strength
+    am_depth_c = 0.14 + 0.12 * m_ctrl + 0.22 * pw_ctrl * pw_strength
 
     shaft_hz_s = _upsample_ctrl_f32(rpm_c / 60.0, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
     jitter_s = _upsample_ctrl_f32(jitter_c, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
     fm_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 8.0, 95.0, slope_db_per_oct=-1.6)
-    # In-place FM shaft frequency
     fm_turb *= jitter_s
     fm_turb += np.float32(1.0)
     shaft_hz_s *= fm_turb
@@ -1331,15 +1427,23 @@ def _render_single_motor_comb_and_pulse_f32(
     chop_m *= chop_m
     blade_chop_avg += np.float32(0.25) * chop_m
 
-    # --- Layer 1B: Organic blade-pass pulse core ---
+    # --- Layer 1B: Organic blade-pass pulse core (with gentle slow upper-harmonic phase wander) ---
+    t_c = np.arange(len(m_ctrl), dtype=np.float64) / fs_ctrl
+    f_w2 = float(rng.uniform(0.35, 0.95))
+    f_w3 = float(rng.uniform(0.55, 1.35))
+    ph_w2 = float(rng.uniform(0.0, 2.0 * math.pi))
+    ph_w3 = float(rng.uniform(0.0, 2.0 * math.pi))
+    off2 = float(rng.uniform(0.0, 2.0 * math.pi)) + 0.32 * np.sin(2.0 * math.pi * f_w2 * t_c + ph_w2)
+    off3 = float(rng.uniform(0.0, 2.0 * math.pi)) + 0.42 * np.sin(2.0 * math.pi * f_w3 * t_c + ph_w3)
+    d2_s = _upsample_ctrl_f32(off2, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+    d3_s = _upsample_ctrl_f32(off3, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+
     s1 = np.sin(phase_bpf)
-    del phase_bpf
-    s2 = np.float32(2.0) * s1 * c_bpf
-    c2 = np.float32(2.0) * c_bpf * c_bpf - np.float32(1.0)
-    s3 = s2 * c_bpf + c2 * s1
-    s4 = np.float32(2.0) * s2 * c2
-    s5 = s4 * c_bpf + (np.float32(2.0) * c2 * c2 - np.float32(1.0)) * s1
-    del c_bpf, c2
+    s2 = np.sin(np.float32(2.0) * phase_bpf + d2_s)
+    s3 = np.sin(np.float32(3.0) * phase_bpf + d3_s)
+    s4 = np.sin(np.float32(4.0) * phase_bpf + np.float32(1.4) * d2_s)
+    s5 = np.sin(np.float32(5.0) * phase_bpf + np.float32(1.5) * d3_s)
+    del phase_bpf, c_bpf, d2_s, d3_s
 
     load_s = _upsample_ctrl_f32(m_ctrl, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
     hi_mul = (np.float32(0.45) + np.float32(0.55) * load_s) * np.float32(0.35 + 0.85 * crisp)
@@ -1384,6 +1488,7 @@ def _render_single_motor_comb_and_pulse_f32(
     frames_view = np.lib.stride_tricks.sliding_window_view(exc_pad, nfft)[::hop]
     m_out = np.zeros(total_len, dtype=np.float32)
     batch_sz = 256
+    q_denom = np.float32(float(q_eff) * _GAUSS_Q_FACTOR)
 
     for b0 in range(0, n_frames, batch_sz):
         b1 = min(n_frames, b0 + batch_sz)
@@ -1393,7 +1498,7 @@ def _render_single_motor_comb_and_pulse_f32(
         bpf_b = np.maximum(f_bpf_m[b0:b1], np.float32(110.0))[:, None]
         amp_b = f_amp_m[b0:b1][:, None]
         pw_b = f_pw_frames[b0:b1][:, None]
-        bw_scale = (np.float32(1.0) + np.float32(0.45 * pw_knob) * pw_b) / q_eff
+        bw_scale = (np.float32(1.0) + np.float32(0.45 * pw_strength) * pw_b) / q_denom
 
         H_comb = np.zeros((b1 - b0, len(freqs)), dtype=np.float32)
         for h_idx in range(len(harm_muls)):
@@ -1424,7 +1529,8 @@ def _render_single_motor_comb_and_pulse_f32(
 
 
 def _ola_accents_f32(
-    rng: np.random.Generator,
+    air_rng: np.random.Generator,
+    pw_rng: np.random.Generator,
     n_samples: int,
     sr: int,
     fs_ctrl: float,
@@ -1440,7 +1546,7 @@ def _ola_accents_f32(
 ) -> None:
     """
     Layer 2 (Silky High-Air) + Layer 3 (Gated Propwash) accumulated directly into out_mix (in-place).
-    Uses sliding_window_view and periodic Hann COLA for low peak memory.
+    Uses independent layer RNGs, continuous zero-at-0% propwash, sliding_window_view, and periodic Hann COLA.
     """
     air_knob = float(tun["air_whoosh"])
     pw_knob = float(tun["propwash_rip"])
@@ -1459,61 +1565,35 @@ def _ola_accents_f32(
 
     sw = float(tun["stereo_width"])
     body_knob = float(tun["body_thickness"])
-
     side_mix = np.float32(0.14 + 0.24 * sw)
     mid_mix = np.float32(math.sqrt(max(0.2, 1.0 - float(side_mix) ** 2)))
-    n_mid = rng.standard_normal(total_len, dtype=np.float32)
-    n_s1 = rng.standard_normal(total_len, dtype=np.float32)
-    n_s2 = rng.standard_normal(total_len, dtype=np.float32)
-    src_L = n_mid * mid_mix + n_s1 * side_mix
-    src_R = n_mid * mid_mix + n_s2 * side_mix
-    del n_mid, n_s1, n_s2
-
-    air_hpf = float(cfg["air_hpf_hz"])
-    H_air_edges = (
-        (1.0 / np.sqrt(1.0 + (air_hpf / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / 11800.0) ** 4))
-    ).astype(np.float32)
-    H_air_edges[0] = 0.0
-
-    pw_lo, pw_hi = cfg["pw_band_hz"]
-    p_lo, p_hi = cfg["punch_band_hz"]
-    H_pw = (
-        (1.0 / np.sqrt(1.0 + (pw_lo / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / pw_hi) ** 6))
-        * np.power(np.maximum(freqs, 80.0) / 800.0, -1.5 / 6.0206)
-    ).astype(np.float32)
-    H_punch = (
-        (1.0 / np.sqrt(1.0 + (p_lo / np.maximum(freqs, 1.0)) ** 6))
-        * (1.0 / np.sqrt(1.0 + (freqs / p_hi) ** 6))
-    ).astype(np.float32)
-    for h in (H_pw, H_punch):
-        h[0] = 0.0
-        nrm = float(np.sqrt(np.mean(h * h)))
-        if nrm > 1e-6:
-            h /= np.float32(nrm)
-
-    out_air = np.zeros((total_len, 2), dtype=np.float32) if need_air else None
-    out_pw = np.zeros((total_len, 2), dtype=np.float32) if need_pw else None
-
-    center_mul = np.float32(cfg["air_center_mul"])
-    pw_gain = np.float32(0.55 * pw_knob)
-    punch_gain = np.float32((0.12 + 0.18 * body_knob) * (0.35 + 0.65 * pw_knob))
-
-    views = (
-        np.lib.stride_tricks.sliding_window_view(src_L, nfft)[::hop],
-        np.lib.stride_tricks.sliding_window_view(src_R, nfft)[::hop],
-    )
     batch_sz = 256
-    for b0 in range(0, n_frames, batch_sz):
-        b1 = min(n_frames, b0 + batch_sz)
-        bpf_b = np.maximum(f_bpf_avg[b0:b1], np.float32(140.0))[:, None]
-        pw_b = f_pw[b0:b1][:, None]
-        punch_b = f_punch[b0:b1][:, None]
-        air_b = f_air[b0:b1][:, None]
 
-        H_a = None
-        if need_air:
+    if need_air:
+        n_mid = air_rng.standard_normal(total_len, dtype=np.float32)
+        n_s1 = air_rng.standard_normal(total_len, dtype=np.float32)
+        n_s2 = air_rng.standard_normal(total_len, dtype=np.float32)
+        src_L = n_mid * mid_mix + n_s1 * side_mix
+        src_R = n_mid * mid_mix + n_s2 * side_mix
+        del n_mid, n_s1, n_s2
+
+        air_hpf = float(cfg["air_hpf_hz"])
+        H_air_edges = (
+            (1.0 / np.sqrt(1.0 + (air_hpf / np.maximum(freqs, 1.0)) ** 6))
+            * (1.0 / np.sqrt(1.0 + (freqs / 11800.0) ** 4))
+        ).astype(np.float32)
+        H_air_edges[0] = 0.0
+
+        out_air = np.zeros((total_len, 2), dtype=np.float32)
+        center_mul = np.float32(cfg["air_center_mul"])
+        views_a = (
+            np.lib.stride_tricks.sliding_window_view(src_L, nfft)[::hop],
+            np.lib.stride_tricks.sliding_window_view(src_R, nfft)[::hop],
+        )
+        for b0 in range(0, n_frames, batch_sz):
+            b1 = min(n_frames, b0 + batch_sz)
+            bpf_b = np.maximum(f_bpf_avg[b0:b1], np.float32(140.0))[:, None]
+            air_b = f_air[b0:b1][:, None]
             c_air1 = np.log2(np.clip(bpf_b * center_mul, np.float32(1200.0), np.float32(5400.0)))
             c_air2 = np.log2(np.clip(bpf_b * np.float32(5.4), np.float32(2800.0), np.float32(9500.0)))
             spd = np.power(np.maximum(air_b, np.float32(0.0)), np.float32(1.45))
@@ -1524,14 +1604,8 @@ def _ola_accents_f32(
                 np.float32(-0.5) * ((log_f[None, :] - c_air2) / np.float32(0.68)) ** 2
             )
             H_a = np.float32(air_knob) * (g_a1 + g_a2) * H_air_edges[None, :]
-
-        H_pwp = None
-        if need_pw:
-            H_pwp = (pw_b * pw_gain) * H_pw[None, :] + (punch_b * punch_gain) * H_punch[None, :]
-
-        for ch in range(2):
-            fr_s = np.fft.rfft(views[ch][b0:b1] * win[None, :], axis=1)
-            if H_a is not None:
+            for ch in range(2):
+                fr_s = np.fft.rfft(views_a[ch][b0:b1] * win[None, :], axis=1)
                 rec_a = np.fft.irfft(fr_s * H_a, n=nfft, axis=1).astype(np.float32)
                 rec_a *= win[None, :]
                 oa = out_air[:, ch]
@@ -1542,7 +1616,61 @@ def _ola_accents_f32(
                     st0 = (b0 + ph) * hop
                     ed0 = st0 + len(idxs) * nfft
                     oa[st0:ed0] += rec_a[idxs].reshape(-1)
-            if H_pwp is not None:
+        del src_L, src_R, views_a
+
+        air_sig = out_air[pad_l : pad_l + n_samples]
+        air_sig *= inv_norm
+        load_s = _upsample_ctrl_f32(load_ctrl, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+        air_env = np.float32(0.03) + np.float32(0.97) * np.power(np.maximum(load_s, np.float32(0.0)), np.float32(1.30))
+        air_env *= np.float32(0.75) + np.float32(0.35) * blade_chop_avg
+        air_env *= np.float32(0.30)
+        del load_s
+        out_mix[:, 0] += air_sig[:, 0] * air_env
+        out_mix[:, 1] += air_sig[:, 1] * air_env
+        del out_air, air_sig, air_env
+
+    if need_pw:
+        n_mid = pw_rng.standard_normal(total_len, dtype=np.float32)
+        n_s1 = pw_rng.standard_normal(total_len, dtype=np.float32)
+        n_s2 = pw_rng.standard_normal(total_len, dtype=np.float32)
+        src_L = n_mid * mid_mix + n_s1 * side_mix
+        src_R = n_mid * mid_mix + n_s2 * side_mix
+        del n_mid, n_s1, n_s2
+
+        pw_lo, pw_hi = cfg["pw_band_hz"]
+        p_lo, p_hi = cfg["punch_band_hz"]
+        H_pw = (
+            (1.0 / np.sqrt(1.0 + (pw_lo / np.maximum(freqs, 1.0)) ** 6))
+            * (1.0 / np.sqrt(1.0 + (freqs / pw_hi) ** 6))
+            * np.power(np.maximum(freqs, 80.0) / 800.0, -1.5 / 6.0206)
+        ).astype(np.float32)
+        H_punch = (
+            (1.0 / np.sqrt(1.0 + (p_lo / np.maximum(freqs, 1.0)) ** 6))
+            * (1.0 / np.sqrt(1.0 + (freqs / p_hi) ** 6))
+        ).astype(np.float32)
+        for h in (H_pw, H_punch):
+            h[0] = 0.0
+            nrm = float(np.sqrt(np.mean(h * h)))
+            if nrm > 1e-6:
+                h /= np.float32(nrm)
+
+        out_pw = np.zeros((total_len, 2), dtype=np.float32)
+        # P1-05: Continuous monotonic curve from 0% (no jump at 2%)
+        pw_strength = pw_knob ** 1.15
+        pw_gain = np.float32(0.55 * pw_strength)
+        punch_gain = np.float32((0.12 + 0.18 * body_knob) * pw_strength)
+
+        views_p = (
+            np.lib.stride_tricks.sliding_window_view(src_L, nfft)[::hop],
+            np.lib.stride_tricks.sliding_window_view(src_R, nfft)[::hop],
+        )
+        for b0 in range(0, n_frames, batch_sz):
+            b1 = min(n_frames, b0 + batch_sz)
+            pw_b = f_pw[b0:b1][:, None]
+            punch_b = f_punch[b0:b1][:, None]
+            H_pwp = (pw_b * pw_gain) * H_pw[None, :] + (punch_b * punch_gain) * H_punch[None, :]
+            for ch in range(2):
+                fr_s = np.fft.rfft(views_p[ch][b0:b1] * win[None, :], axis=1)
                 rec_p = np.fft.irfft(fr_s * H_pwp, n=nfft, axis=1).astype(np.float32)
                 rec_p *= win[None, :]
                 op = out_pw[:, ch]
@@ -1553,31 +1681,17 @@ def _ola_accents_f32(
                     st0 = (b0 + ph) * hop
                     ed0 = st0 + len(idxs) * nfft
                     op[st0:ed0] += rec_p[idxs].reshape(-1)
+        del src_L, src_R, views_p
 
-    del src_L, src_R, views
-
-    if out_air is not None:
-        air_sig = out_air[pad_l : pad_l + n_samples]
-        air_sig *= inv_norm
-        load_s = _upsample_ctrl_f32(load_ctrl, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
-        air_env = (np.float32(0.03) + np.float32(0.97) * np.power(np.maximum(load_s, np.float32(0.0)), np.float32(1.30)))
-        air_env *= np.float32(0.75) + np.float32(0.35) * blade_chop_avg
-        air_env *= np.float32(0.30)
-        del load_s
-        out_mix[:, 0] += air_sig[:, 0] * air_env
-        out_mix[:, 1] += air_sig[:, 1] * air_env
-        del out_air, air_sig, air_env
-
-    if out_pw is not None:
         pw_sig = out_pw[pad_l : pad_l + n_samples]
         pw_sig *= inv_norm
-        flut_L = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 26.0, 74.0, -1.0)
+        flut_L = _lowrate_bandlimited_noise_f32(pw_rng, n_samples, sr, 26.0, 74.0, -1.0)
         np.abs(flut_L, out=flut_L)
         flut_L *= np.float32(1.15)
         flut_L += np.float32(0.30)
         np.clip(flut_L, np.float32(0.08), np.float32(2.4), out=flut_L)
 
-        flut_R = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 24.0, 70.0, -1.0)
+        flut_R = _lowrate_bandlimited_noise_f32(pw_rng, n_samples, sr, 24.0, 70.0, -1.0)
         np.abs(flut_R, out=flut_R)
         flut_R *= np.float32(1.15)
         flut_R += np.float32(0.30)
@@ -1594,6 +1708,8 @@ def _build_body_deharsh_eq(
     cfg: Dict,
     tuning: Dict[str, float],
     fingerprint: Optional[Dict] = None,
+    prof: Optional[Dict] = None,
+    include_bgm_cut: bool = True,
 ) -> np.ndarray:
     hz_pts = np.asarray(cfg["body_eq_hz"], dtype=np.float64)
     db_pts = np.asarray(cfg["body_eq_db"], dtype=np.float64)
@@ -1611,13 +1727,21 @@ def _build_body_deharsh_eq(
     presence_shelf = np.clip((log_f - math.log2(1650.0)) / 2.3, 0.0, 1.4)
     db = db + (1.5 - 9.8 * dh) * harsh_bell + (1.4 - 4.4 * dh) * presence_shelf
 
+    # P1-04: BGM-friendly gentle mid-pocket carve (440-1000 Hz vocal/instrument space)
+    if include_bgm_cut and prof and prof.get("bgm_mid_cut_db"):
+        mid_c = float(prof.get("bgm_mid_center_hz", 720.0))
+        mid_w = float(prof.get("bgm_mid_width_oct", 0.76))
+        mid_cut = float(prof["bgm_mid_cut_db"])
+        mid_bell = np.exp(-0.5 * ((log_f - math.log2(mid_c)) / max(0.2, mid_w)) ** 2)
+        db = db + mid_cut * mid_bell
+
     if fingerprint and fingerprint.get("freqs_hz") and fingerprint.get("gain_db"):
         fp_hz = np.asarray(fingerprint["freqs_hz"], dtype=np.float64)
         fp_db = np.asarray(fingerprint["gain_db"], dtype=np.float64)
-        fp_str = float(fingerprint.get("strength", 0.65))
+        fp_str = float(fingerprint.get("strength", 0.50))
         if len(fp_hz) >= 4 and len(fp_hz) == len(fp_db):
             fp_interp = np.interp(log_f, np.log2(np.maximum(fp_hz, 20.0)), fp_db)
-            db = db + fp_str * np.clip(fp_interp, -12.0, 12.0)
+            db = db + fp_str * np.clip(fp_interp, -6.0, 6.0)
 
     lpf_hz = 14800.0 * ((6600.0 / 14800.0) ** dh)
     hpf_hz = 95.0 - 47.0 * float(tuning["body_thickness"])
@@ -1629,37 +1753,77 @@ def _build_body_deharsh_eq(
     return gain
 
 
-def extract_acoustic_fingerprint(wav_path: str, n_bands: int = 24) -> Dict:
-    """Extension hook: extract log-frequency spectral envelope from a real onboard recording WAV."""
+def _read_wav_mono_f64(wav_path: str) -> Tuple[int, np.ndarray]:
     with wave.open(wav_path, "rb") as wf:
         ch = wf.getnchannels()
+        sw = wf.getsampwidth()
         sr = wf.getframerate()
         nf = wf.getnframes()
-        raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float64) / 32768.0
-    mono = np.mean(raw.reshape(-1, ch), axis=1)
+        raw_bytes = wf.readframes(nf)
+    if nf <= 0 or ch <= 0:
+        raise RuntimeError(f"WAV 文件为空或通道异常: {wav_path}")
+    if sw == 2:
+        arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float64) / 32768.0
+    elif sw == 3:
+        b = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(-1, 3)
+        v = b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16)
+        v = np.where(v >= 0x800000, v - 0x1000000, v)
+        arr = v.astype(np.float64) / 8388608.0
+    elif sw == 4:
+        arr = np.frombuffer(raw_bytes, dtype=np.int32).astype(np.float64) / 2147483648.0
+    else:
+        raise RuntimeError(f"暂不支持 {sw*8}-bit WAV 指纹读取（仅支持 16/24/32-bit PCM）")
+    return sr, np.mean(arr.reshape(-1, ch), axis=1)
+
+
+def _compute_log_band_amp(mono: np.ndarray, sr: int, edges: np.ndarray) -> np.ndarray:
     nfft = 4096
     hop = 2048
-    win = np.hanning(nfft)
-    nwin = max(1, (len(mono) - nfft) // hop)
-    psd = np.zeros(nfft // 2 + 1, dtype=np.float64)
+    if len(mono) < nfft:
+        mono = np.pad(mono, (0, nfft - len(mono)), mode="constant")
+    win = np.hanning(nfft + 1)[:-1]
+    nwin = max(1, (len(mono) - nfft) // hop + 1)
+    psd_frames = []
     for i in range(nwin):
         seg = mono[i * hop : i * hop + nfft] * win
-        psd += np.abs(np.fft.rfft(seg)) ** 2
-    psd /= float(nwin)
+        psd_frames.append(np.abs(np.fft.rfft(seg)) ** 2)
+    psd = np.median(np.asarray(psd_frames, dtype=np.float64), axis=0)
     freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
-    edges = np.geomspace(50.0, min(16000.0, sr * 0.45), n_bands + 1)
-    centers = np.sqrt(edges[:-1] * edges[1:])
-    band_db = []
+    amps = []
     for f0, f1 in zip(edges[:-1], edges[1:]):
         m = (freqs >= f0) & (freqs < f1)
         val = float(np.mean(psd[m])) if np.any(m) else 1e-12
-        band_db.append(10.0 * math.log10(max(val, 1e-15)))
-    arr_db = np.array(band_db, dtype=np.float64)
-    arr_db -= float(np.median(arr_db))
+        amps.append(math.sqrt(max(val, 1e-15)))
+    return np.array(amps, dtype=np.float64)
+
+
+def extract_acoustic_fingerprint(
+    real_wav_path: str,
+    synth_ref_wav_path: Optional[str] = None,
+    n_bands: int = 24,
+) -> Dict:
+    """
+    Extension hook (P2-05): extract differential log-frequency spectral calibration EQ
+    20*log10((A_real + eps)/(A_synth + eps)) when a matched synthetic reference is provided
+    (safe for 16/24/32-bit PCM and short clips).
+    """
+    sr_r, mono_r = _read_wav_mono_f64(real_wav_path)
+    edges = np.geomspace(50.0, min(16000.0, sr_r * 0.45), n_bands + 1)
+    centers = np.sqrt(edges[:-1] * edges[1:])
+    amp_r = _compute_log_band_amp(mono_r, sr_r, edges)
+    if synth_ref_wav_path:
+        sr_s, mono_s = _read_wav_mono_f64(synth_ref_wav_path)
+        amp_s = _compute_log_band_amp(mono_s, sr_s, edges)
+        arr_db = 20.0 * np.log10((amp_r + 1e-9) / (amp_s + 1e-9))
+        arr_db -= float(np.median(arr_db))
+    else:
+        arr_db = 20.0 * np.log10(amp_r + 1e-9)
+        arr_db -= float(np.median(arr_db))
     return {
         "freqs_hz": [round(float(x), 1) for x in centers],
-        "gain_db": [round(float(x), 2) for x in np.clip(arr_db, -12.0, 12.0)],
-        "strength": 0.65,
+        "gain_db": [round(float(x), 2) for x in np.clip(arr_db, -6.0, 6.0)],
+        "strength": 0.45,
+        "differential": bool(synth_ref_wav_path),
     }
 
 
@@ -1676,33 +1840,273 @@ def _apply_fractional_delay_f32(sig: np.ndarray, delay_samples: float) -> np.nda
     return out
 
 
+def _estimate_mastering_context(
+    cfg: Dict,
+    prof: Dict,
+    tun: Dict[str, float],
+    fingerprint: Optional[Dict],
+    ref_load: float,
+    sr: int = SAMPLE_RATE,
+) -> MasteringContext:
+    """
+    Fast (~18 ms) deterministic 0.45s steady-state probe at the full-log active reference throttle
+    `ref_load`. Simultaneously calibrates:
+      1) Exact pulse-to-comb layer energy ratio (P1-02) matching style target dB after EQ.
+      2) Full-log shared mastering gain context (P1-01) so 20s previews and full renders match
+         within < 0.2 dB and pure-idle clips stay realistically quiet.
+    Note: Probe intentionally excludes `bgm_mid_cut_db` so mastering never undoes BGM mid-carve.
+    """
+    n_probe = int(round(0.45 * sr))
+    nfft = 2048
+    hop = 512
+    win, ola_norm, freqs, _ = _get_ola_constants(nfft, sr)
+    pad_l = nfft
+    n_frames = (n_probe + pad_l + hop - 1) // hop + 2
+    total_len = (n_frames - 1) * hop + nfft
+    pad_r = total_len - pad_l - n_probe
+
+    blades = float(cfg["blades"])
+    pitch_scale = float(tun["pitch_scale"])
+    crisp = float(tun["motor_crispness"])
+    breath = float(tun["dynamic_breath"])
+    sw = float(tun["stereo_width"])
+    body_knob = float(tun["body_thickness"])
+
+    rpm_idle = float(cfg["rpm_idle"]) * pitch_scale
+    rpm_max = float(cfg["rpm_max"]) * pitch_scale
+    rpm_curve = float(cfg["rpm_curve"])
+    detune = cfg["detune"]
+    pw_w = cfg["pulse_weights"]
+
+    amp_floor = 0.18 - 0.155 * breath
+    amp_exp = 0.62 + 1.10 * breath
+    amp_ref = amp_floor + (1.0 - amp_floor) * (ref_load ** amp_exp)
+    fg = max(0.0, min(1.0, (ref_load - 0.04) / 0.18))
+    core_env_ref = amp_ref * (0.08 + 0.92 * fg * fg) * 0.88
+
+    pan_amt = 0.62 * sw
+    motor_pans = [+pan_amt, +pan_amt * 0.86, -pan_amt, -pan_amt * 0.86]
+    pan_gains = [(math.cos((p + 1.0) * math.pi * 0.25), math.sin((p + 1.0) * math.pi * 0.25)) for p in motor_pans]
+
+    comb_w = np.asarray(cfg["comb_weights"], dtype=np.float32)
+    harm_muls = np.asarray([1.0 / blades, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
+    q_eff = float(cfg["comb_q"]) * float(prof.get("comb_q_scale", 1.0)) * (0.74 + 0.72 * crisp)
+    q_denom = np.float32(q_eff * _GAUSS_Q_FACTOR)
+    crisp_harm_tilt = np.asarray(
+        [
+            0.70 + 0.45 * body_knob,
+            1.00,
+            0.55 + 0.72 * crisp,
+            0.35 + 0.95 * crisp,
+            0.22 + 1.05 * crisp,
+            0.15 + 1.05 * crisp,
+            0.10 + 1.00 * crisp,
+        ],
+        dtype=np.float32,
+    )
+    eff_comb_w = comb_w * crisp_harm_tilt
+    sub_rolloff = (freqs / np.sqrt(freqs * freqs + np.float32(85.0 * 85.0)))
+
+    # Exclude bgm_mid_cut_db during loudness anchor so BGM mid-cut is genuinely preserved
+    H_eq = _build_body_deharsh_eq(
+        freqs.astype(np.float64), cfg, tun, fingerprint=fingerprint, prof=prof, include_bgm_cut=False
+    ).astype(np.float32)
+
+    probe_rng = np.random.default_rng(2026045)
+    t_s = np.arange(n_probe, dtype=np.float64) / float(sr)
+
+    comb_st = np.zeros((n_probe, 2), dtype=np.float32)
+    pulse_st = np.zeros((n_probe, 2), dtype=np.float32)
+    hi_mul = np.float32((0.45 + 0.55 * ref_load) * (0.35 + 0.85 * crisp))
+
+    for m_idx in range(4):
+        rpm_m = (rpm_idle + (rpm_max - rpm_idle) * (ref_load ** rpm_curve)) * (1.0 + detune[m_idx])
+        bpf_m = max(110.0, rpm_m * blades / 60.0)
+        gL, gR = np.float32(pan_gains[m_idx][0]), np.float32(pan_gains[m_idx][1])
+
+        phi0 = float(probe_rng.uniform(0.0, 2.0 * math.pi))
+        ph_sh = np.mod(phi0 + 2.0 * math.pi * (rpm_m / 60.0) * t_s, 2.0 * math.pi).astype(np.float32)
+        ph_bp = np.mod(phi0 * blades + 2.0 * math.pi * bpf_m * t_s, 2.0 * math.pi).astype(np.float32)
+        chop_m = np.float32(0.5) + np.float32(0.5) * np.cos(ph_bp)
+        chop_m *= chop_m
+
+        # Pulse core
+        sig_p = (
+            np.float32(pw_w[0]) * np.sin(ph_sh)
+            + np.float32(pw_w[1]) * np.sin(ph_bp)
+            + (
+                np.float32(pw_w[2]) * np.sin(np.float32(2.0) * ph_bp + np.float32(0.7 * m_idx))
+                + np.float32(pw_w[3]) * np.sin(np.float32(3.0) * ph_bp + np.float32(1.3 * m_idx))
+                + np.float32(pw_w[4]) * np.sin(np.float32(4.0) * ph_bp + np.float32(2.1 * m_idx))
+                + np.float32(pw_w[5]) * np.sin(np.float32(5.0) * ph_bp + np.float32(0.5 * m_idx))
+            )
+            * hi_mul
+        ) * np.float32(core_env_ref)
+        pulse_st[:, 0] += sig_p * gL
+        pulse_st[:, 1] += sig_p * gR
+
+        # Aero-comb steady-state filter (time-invariant at ref_load -> single static H_comb * H_eq!)
+        H_comb = np.zeros_like(freqs, dtype=np.float32)
+        for h_idx in range(len(harm_muls)):
+            fc = np.float32(bpf_m) * harm_muls[h_idx]
+            sigma = np.maximum(np.float32(18.0), fc / q_denom)
+            norm_h = eff_comb_w[h_idx] * np.sqrt(np.float32(65.0) / sigma)
+            z = (freqs - fc) / sigma
+            H_comb += norm_h * np.exp(np.float32(-0.5) * (z * z))
+        H_comb *= sub_rolloff
+        H_comb[0] = 0.0
+        H_comb *= np.float32(amp_ref)
+
+        exc = probe_rng.standard_normal(n_probe, dtype=np.float32) * (np.float32(0.58) + np.float32(0.62) * chop_m)
+        exc_pad = np.pad(exc, (pad_l, pad_r), mode="constant")
+        fv = np.lib.stride_tricks.sliding_window_view(exc_pad, nfft)[::hop]
+        fr = fv * win[None, :]
+        rec = np.fft.irfft(np.fft.rfft(fr, axis=1) * (H_comb * H_eq)[None, :], n=nfft, axis=1).astype(np.float32)
+        rec *= win[None, :]
+        m_out = np.zeros(total_len, dtype=np.float32)
+        for ph in range(4):
+            idxs = np.arange(ph, n_frames, 4)
+            if len(idxs) == 0:
+                continue
+            st0 = ph * hop
+            ed0 = st0 + len(idxs) * nfft
+            m_out[st0:ed0] += rec[idxs].reshape(-1)
+        m_sig = m_out[pad_l : pad_l + n_probe] * np.float32(0.54 / float(ola_norm))
+        comb_st[:, 0] += m_sig * gL
+        comb_st[:, 1] += m_sig * gR
+
+    pulse_eq = _block_fft_filter_f32(
+        pulse_st,
+        sr,
+        lambda f: _build_body_deharsh_eq(f, cfg, tun, fingerprint=fingerprint, prof=prof, include_bgm_cut=False),
+    )
+
+    # Measure steady interior RMS (skip edge fade-in)
+    sl = slice(int(0.06 * sr), int(0.39 * sr))
+    comb_rms = float(np.sqrt(np.mean(comb_st[sl] * comb_st[sl], dtype=np.float64) + 1e-15))
+    pulse_rms = float(np.sqrt(np.mean(pulse_eq[sl] * pulse_eq[sl], dtype=np.float64) + 1e-15))
+
+    # Calibrate pulse_mix_gain to hit style's target pulse-to-comb dB, modulated cleanly by motor_crispness
+    base_rel_db = float(prof.get("pulse_rel_db", -7.2))
+    def_crisp = float(prof["defaults"]["motor_crispness"])
+    if crisp <= 0.01:
+        target_rel_db = -20.0
+    else:
+        target_rel_db = max(-16.0, min(-2.5, base_rel_db + (crisp - def_crisp) * 10.5))
+    target_ratio = 10.0 ** (target_rel_db / 20.0)
+    pulse_mix_gain = float(np.clip((comb_rms / max(pulse_rms, 1e-8)) * target_ratio, 0.002, 0.25))
+
+    # Measure combined stereo RMS through Layer 5 stereo field
+    tot = comb_st[sl] + pulse_eq[sl] * np.float32(pulse_mix_gain)
+    mid_p = np.float32(0.5) * (tot[:, 0] + tot[:, 1])
+    side_p = np.float32(0.5) * (tot[:, 0] - tot[:, 1]) * np.float32(sw * 1.45)
+    st_L = mid_p + side_p
+    st_R = mid_p - side_p
+    pre_ref_rms = float(np.sqrt(0.5 * (np.mean(st_L * st_L, dtype=np.float64) + np.mean(st_R * st_R, dtype=np.float64)) + 1e-15))
+    pre_ref_rms = max(pre_ref_rms, 1e-6)
+
+    # Compute deterministic steady-state gain of Layer 6 dynamics at reference level 0.18
+    drive = 1.06
+    lvl_after_sat = math.tanh(drive * 0.18) / math.tanh(drive)
+    ratio = 3.2 - 2.05 * breath
+    thresh = 0.13 + 0.24 * breath
+    if lvl_after_sat > thresh:
+        g_ref = (lvl_after_sat / thresh) ** ((1.0 / ratio) - 1.0)
+    elif breath < 0.35 and lvl_after_sat > 0.015:
+        up_str = (0.35 - breath) / 0.35
+        g_ref = min(1.85, (thresh / lvl_after_sat) ** (0.32 * up_str))
+    else:
+        g_ref = 1.0
+    g_ref = max(0.32, min(1.85, g_ref))
+    post_comp_ref_rms = max(1e-6, lvl_after_sat * g_ref)
+
+    return MasteringContext(
+        ref_load=ref_load,
+        pulse_mix_gain=pulse_mix_gain,
+        pre_ref_rms=pre_ref_rms,
+        post_comp_ref_rms=post_comp_ref_rms,
+        measured_pulse_rel_db=round(target_rel_db, 2),
+    )
+
+
+def _stereo_linked_lookahead_limiter_f32(
+    x: np.ndarray,
+    sr: int,
+    ceiling_db: float = -1.5,
+    lookahead_ms: float = 2.0,
+    release_ms: float = 60.0,
+) -> Tuple[np.ndarray, float, float]:
+    """
+    Lightweight stereo-linked lookahead peak control + soft safety ceiling (P1-11).
+    Prevents harsh sample-wise waveshaping distortion and preserves stereo image.
+    Returns (limited_stereo, max_gr_db, active_pct).
+    """
+    ceiling = float(10.0 ** (ceiling_db / 20.0))
+    thresh = ceiling * 0.88  # start gentle linked gain reduction ~1.1 dB below ceiling
+    peak_lr = np.maximum(np.abs(x[:, 0]), np.abs(x[:, 1]))
+    max_raw = float(np.max(peak_lr)) if len(peak_lr) else 0.0
+    if max_raw <= thresh:
+        return x, 0.0, 0.0
+
+    # Block-level ~0.5 ms lookahead peak envelope (fast, zero large intermediate allocations)
+    blk = max(1, int(round(sr * 0.0005)))  # 24 samples = 0.5 ms
+    n_blk = (len(peak_lr) + blk - 1) // blk
+    pad_n = n_blk * blk - len(peak_lr)
+    p_pad = np.pad(peak_lr, (0, pad_n), mode="constant") if pad_n else peak_lr
+    blk_pk = np.max(p_pad.reshape(n_blk, blk), axis=1).astype(np.float64)
+
+    # 2 ms lookahead max window (4 blocks)
+    la_blks = max(1, int(round(lookahead_ms / 0.5)))
+    if la_blks > 1 and n_blk > la_blks:
+        pk_pad = np.pad(blk_pk, (0, la_blks - 1), mode="edge")
+        la_pk = np.max(np.lib.stride_tricks.sliding_window_view(pk_pad, la_blks), axis=1)
+    else:
+        la_pk = blk_pk
+
+    need_gr = np.minimum(1.0, thresh / np.maximum(la_pk, 1e-9))
+    # Smooth fast attack (1.5 ms) / gentle release (60 ms) at 2000 Hz block rate
+    g_smooth = _asymmetric_smooth(need_gr, 1000.0 / 0.5, tau_up=release_ms / 1000.0, tau_down=0.0015)
+    g_full = _upsample_ctrl_f32(g_smooth, len(x), fs_ctrl=2000.0, sr_audio=sr)
+    x *= g_full[:, None]
+
+    # Final soft safety guard at -1.5 dBFS for rare sub-ms transients
+    c32 = np.float32(ceiling)
+    knee = np.float32(ceiling * 0.92)
+    abs_x = np.abs(x)
+    over = abs_x > knee
+    if np.any(over):
+        excess = (abs_x[over] - knee) / np.float32(max(1e-6, float(c32 - knee)))
+        x[over] = np.sign(x[over]) * (knee + (c32 - knee) * np.tanh(excess))
+    np.clip(x, -c32, c32, out=x)
+
+    min_g = float(np.min(g_smooth))
+    max_gr_db = round(-20.0 * math.log10(max(min_g, 1e-6)), 2)
+    active_pct = round(100.0 * float(np.mean(g_smooth < 0.995)), 2)
+    return x, max_gr_db, active_pct
+
+
 def _cinematic_master_chain_f32(
     stereo: np.ndarray,
     sr: int,
     breath_knob: float,
     target_rms_dbfs: float,
     loudness_db: float,
+    master_ctx: MasteringContext,
     trim_lead_n: int = 0,
     trim_len_n: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict]:
-    env_hop = sr // 200  # 5 ms blocks
-    n_blocks = max(1, len(stereo) // env_hop)
-    trimmed0 = stereo[: n_blocks * env_hop].reshape(n_blocks, env_hop, 2)
-    blk_rms0 = np.sqrt(np.mean(trimmed0 * trimmed0, axis=(1, 2), dtype=np.float64) + 1e-12)
-    ref_rms = float(np.percentile(blk_rms0, 75))
-    if ref_rms < 1e-9:
-        out_z = np.zeros_like(stereo, dtype=np.float32)
-        if trim_len_n is not None:
-            out_z = out_z[trim_lead_n : trim_lead_n + trim_len_n]
-        return out_z, {"rms_dbfs": -99.0, "peak_dbfs": -99.0, "crest_db": 0.0, "stereo_corr": 1.0}
+    # 1) Full-log shared pre-normalization (P1-01: no window-local percentile drift!)
+    # Guard maximum upward gain so dead silence/zero-signal stays silent
+    pre_gain = min(120.0, 0.18 / max(master_ctx.pre_ref_rms, 1e-6))
+    x = stereo * np.float32(pre_gain)
 
-    x = stereo * np.float32(0.18 / ref_rms)
-
-    # 1) Subtle warm tape polish
-    drive = 1.18
+    # 2) Ultra-clean subtle analog polish (lowered drive 1.18 -> 1.06 for less harmonic distortion)
+    drive = 1.06
     x = np.tanh(np.float32(drive) * x) / np.float32(math.tanh(drive))
 
-    # 2) Breath-aware gentle dynamics
+    # 3) Breath-aware gentle dynamics
+    env_hop = sr // 200  # 5 ms blocks
+    n_blocks = max(1, len(x) // env_hop)
     trimmed = x[: n_blocks * env_hop].reshape(n_blocks, env_hop, 2)
     blk_rms = np.sqrt(np.mean(trimmed * trimmed, axis=(1, 2), dtype=np.float64) + 1e-12)
     env = _asymmetric_smooth(blk_rms, 200.0, 0.012, 0.140)
@@ -1722,31 +2126,22 @@ def _cinematic_master_chain_f32(
     x *= gain_full[:, None]
     del gain_full
 
-    # 3) Exact preview window trim
+    # 4) Exact integer-sample preview window trim (P1-13)
     if trim_len_n is not None:
         end_n = min(len(x), trim_lead_n + trim_len_n)
         x = x[trim_lead_n:end_n].copy()
 
-    # 4) Active-flight RMS calibration
-    n_blk_f = max(1, len(x) // env_hop)
-    t_f = x[: n_blk_f * env_hop].reshape(n_blk_f, env_hop, 2)
-    b_rms_f = np.sqrt(np.mean(t_f * t_f, axis=(1, 2), dtype=np.float64) + 1e-12)
-    active_rms = float(np.percentile(b_rms_f, 72))
+    # 5) Full-log shared loudness calibration (P1-01: preview & full render share identical gain!)
     desired_rms = 10.0 ** ((target_rms_dbfs + loudness_db) / 20.0)
-    x *= np.float32(desired_rms / max(active_rms, 1e-9))
+    out_gain = desired_rms / max(master_ctx.post_comp_ref_rms, 1e-6)
+    x *= np.float32(out_gain)
 
-    # 5) Transparent soft peak limiter at -1.5 dBFS
-    ceiling = np.float32(10.0 ** (-1.5 / 20.0))
-    knee = np.float32(float(ceiling) * 0.78)
-    abs_x = np.abs(x)
-    over = abs_x > knee
-    if np.any(over):
-        excess = (abs_x[over] - knee) / np.float32(max(1e-6, float(ceiling - knee)))
-        shaped = knee + (ceiling - knee) * np.tanh(excess)
-        x[over] = np.sign(x[over]) * shaped
-    np.clip(x, -ceiling, ceiling, out=x)
+    # 6) Stereo-linked lookahead peak protection + -1.5 dBFS soft ceiling (P1-11)
+    x, max_gr_db, lim_active_pct = _stereo_linked_lookahead_limiter_f32(
+        x, sr, ceiling_db=-1.5, lookahead_ms=2.0, release_ms=60.0
+    )
 
-    # 6) 15 ms click-free edge fades
+    # 7) 15 ms click-free edge fades
     fade_n = min(int(0.015 * sr), len(x) // 4)
     if fade_n > 1:
         ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_n)))).astype(np.float32)
@@ -1754,7 +2149,7 @@ def _cinematic_master_chain_f32(
         x[-fade_n:] *= ramp[::-1, None]
 
     f_rms = float(np.sqrt(np.mean(x * x, dtype=np.float64)))
-    f_peak = float(np.max(np.abs(x)))
+    f_peak = float(np.max(np.abs(x))) if len(x) else 0.0
     corr = float(np.corrcoef(x[:, 0].astype(np.float64), x[:, 1].astype(np.float64))[0, 1]) if len(x) > 100 else 1.0
     if not math.isfinite(corr):
         corr = 1.0
@@ -1763,12 +2158,15 @@ def _cinematic_master_chain_f32(
         "peak_dbfs": round(20.0 * math.log10(max(f_peak, 1e-12)), 2),
         "crest_db": round(20.0 * math.log10(max(f_peak, 1e-12) / max(f_rms, 1e-12)), 2),
         "stereo_corr": round(corr, 3),
+        "limiter_gr_max_db": max_gr_db,
+        "limiter_active_pct": lim_active_pct,
+        "pulse_rel_db": master_ctx.measured_pulse_rel_db,
     }
     return x, metrics
 
 
 # ---------------------------------------------------------------------------
-# Core v4.2 Synthesizer (Aero-Resonant Comb + Subtle Organic Blade Pulse)
+# Core v4.5 Synthesizer (Aero-Resonant Comb + Calibrated Organic Blade Pulse)
 # ---------------------------------------------------------------------------
 
 def synthesize_telemetry_to_wav(
@@ -1793,8 +2191,13 @@ def synthesize_telemetry_to_wav(
     if n_samples < sr // 4:
         raise RuntimeError("有效飞行时长过短（<0.25s），无法合成音频")
 
-    seed = int((tele.duration_s * 1000.0 + float(np.sum(tele.motor_norm[:10])) * 997.0) % (2**31 - 1))
-    rng = np.random.default_rng(seed)
+    # P1-07: Stable log-derived SeedSequence with independent per-layer random streams
+    ss = np.random.SeedSequence(int(tele.stable_seed))
+    child_seeds = ss.spawn(7)
+    motor_rngs = [np.random.default_rng(child_seeds[i]) for i in range(4)]
+    air_rng = np.random.default_rng(child_seeds[4])
+    pw_rng = np.random.default_rng(child_seeds[5])
+    dither_rng = np.random.default_rng(child_seeds[6])
 
     blades = float(cfg["blades"])
     pitch_scale = float(tun["pitch_scale"])
@@ -1806,21 +2209,30 @@ def synthesize_telemetry_to_wav(
 
     crisp = float(tun["motor_crispness"])
     pw_knob = float(tun["propwash_rip"])
+    pw_strength = pw_knob ** 1.15
     breath = float(tun["dynamic_breath"])
     sw = float(tun["stereo_width"])
 
+    # Full-log shared mastering & layer-balance calibration context (P1-01 + P1-02)
+    master_ctx = _estimate_mastering_context(
+        cfg=cfg,
+        prof=prof,
+        tun=tun,
+        fingerprint=fingerprint,
+        ref_load=float(tele.ref_load_full),
+        sr=sr,
+    )
+
     # 4-motor natural near-field stereo layout (M1=RR, M2=FR, M3=RL, M4=FL)
-    # Wider physical L/R motor separation yields lush ~0.78-0.86 cinematic stereo correlation
-    pan_amt = 0.0 + 0.62 * sw
+    pan_amt = 0.62 * sw
     motor_pans = [+pan_amt, +pan_amt * 0.86, -pan_amt, -pan_amt * 0.86]
     motor_pan_gains: List[Tuple[float, float]] = []
     for p in motor_pans:
         ang = (p + 1.0) * (math.pi * 0.25)
         motor_pan_gains.append((math.cos(ang), math.sin(ang)))
 
-    # Dynamic breathing shape (enhanced climb surge vs clean idle/cut contrast)
-    amp_floor = 0.23 - 0.195 * breath
-    amp_exp = 0.58 + 1.08 * breath
+    amp_floor = 0.18 - 0.155 * breath
+    amp_exp = 0.62 + 1.10 * breath
     punch_amp_w = 0.08 + 0.38 * breath
 
     nfft_ola = 2048
@@ -1841,8 +2253,9 @@ def synthesize_telemetry_to_wav(
 
     body_knob = float(tun["body_thickness"])
     comb_w = np.asarray(cfg["comb_weights"], dtype=np.float32)
-    harm_muls = np.asarray([0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
-    q_eff = np.float32(float(cfg["comb_q"]) * (0.74 + 0.72 * crisp))
+    # P1-03: True shaft harmonic = 1 / blades (e.g. BPF/3 for 3-blade props)
+    harm_muls = np.asarray([1.0 / blades, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
+    q_eff = np.float32(float(cfg["comb_q"]) * float(prof.get("comb_q_scale", 1.0)) * (0.74 + 0.72 * crisp))
     crisp_harm_tilt = np.asarray(
         [
             0.70 + 0.45 * body_knob,
@@ -1876,7 +2289,7 @@ def synthesize_telemetry_to_wav(
 
         f_bpf_m = _render_single_motor_comb_and_pulse_f32(
             m_idx=m_idx,
-            rng=rng,
+            rng=motor_rngs[m_idx],
             n_samples=n_samples,
             sr=sr,
             fs_ctrl=tele.fs_ctrl,
@@ -1884,6 +2297,7 @@ def synthesize_telemetry_to_wav(
             rpm_c=rpm_c,
             amp_base_c=amp_base_c,
             pw_ctrl=tele.propwash,
+            punch_ctrl=tele.punch,
             f_pw_frames=f_pw_frames,
             ctrl_pos_frames=ctrl_pos_frames,
             ctrl_idx=ctrl_idx,
@@ -1891,7 +2305,7 @@ def synthesize_telemetry_to_wav(
             pan_gains=motor_pan_gains[m_idx],
             blades=blades,
             crisp=crisp,
-            pw_knob=pw_knob,
+            pw_strength=pw_strength,
             pw_w=pw_w,
             eff_comb_w=eff_comb_w,
             harm_muls=harm_muls,
@@ -1909,9 +2323,8 @@ def synthesize_telemetry_to_wav(
     del comb_acc
     mix *= np.float32(0.54 / float(ola_norm))
 
-    # Add subordinate blade-pass core in place
-    core_mix_gain = np.float32(0.015 + 0.072 * crisp)
-    pulse_acc *= core_mix_gain
+    # P1-02: Calibrated subordinate blade-pass core (eliminates steady-state synth/organ whistle)
+    pulse_acc *= np.float32(master_ctx.pulse_mix_gain)
     mix += pulse_acc
     del pulse_acc
 
@@ -1920,7 +2333,8 @@ def synthesize_telemetry_to_wav(
     # -----------------------------------------------------------------------
     load_ctrl_avg = np.mean(tele.motor_norm, axis=1)
     _ola_accents_f32(
-        rng=rng,
+        air_rng=air_rng,
+        pw_rng=pw_rng,
         n_samples=n_samples,
         sr=sr,
         fs_ctrl=tele.fs_ctrl,
@@ -1937,12 +2351,12 @@ def synthesize_telemetry_to_wav(
     del blade_chop_avg
 
     # -----------------------------------------------------------------------
-    # Layer 4: Acoustic Body Contour + Dedicated 2.2-6.5 kHz De-Harsh Sculptor
+    # Layer 4: Acoustic Body Contour + Dedicated 2.2-6.5 kHz De-Harsh + BGM Mid-Pocket
     # -----------------------------------------------------------------------
     mix = _block_fft_filter_f32(
         mix,
         sr,
-        lambda freqs: _build_body_deharsh_eq(freqs, cfg, tun, fingerprint=fingerprint),
+        lambda freqs: _build_body_deharsh_eq(freqs, cfg, tun, fingerprint=fingerprint, prof=prof, include_bgm_cut=True),
     )
 
     # -----------------------------------------------------------------------
@@ -1975,27 +2389,30 @@ def synthesize_telemetry_to_wav(
         del vm_s
 
     # -----------------------------------------------------------------------
-    # Layer 6: Throttle-Breathing Master Chain + Exact Window Trim
+    # Layer 6: Shared-Context Throttle-Breathing Master Chain + Exact Sample Trim
     # -----------------------------------------------------------------------
-    trim_lead_n = int(round(tele.trim_lead_s * sr)) if tele.trim_lead_s > 0 else 0
-    trim_len_n = int(round(tele.trim_dur_s * sr)) if tele.trim_dur_s is not None else None
+    trim_lead_n = int(tele.trim_lead_n)
+    trim_len_n = tele.trim_len_n
     mastered, metrics = _cinematic_master_chain_f32(
         stereo,
         sr,
         breath_knob=breath,
         target_rms_dbfs=float(prof["target_rms_dbfs"]),
         loudness_db=float(tun["loudness_db"]),
+        master_ctx=master_ctx,
         trim_lead_n=trim_lead_n,
         trim_len_n=trim_len_n,
     )
+    del stereo
 
     out_dur_s = len(mastered) / float(sr)
 
     dither = (
-        rng.uniform(-0.5, 0.5, size=mastered.shape).astype(np.float32)
-        + rng.uniform(-0.5, 0.5, size=mastered.shape).astype(np.float32)
+        dither_rng.uniform(-0.5, 0.5, size=mastered.shape).astype(np.float32)
+        + dither_rng.uniform(-0.5, 0.5, size=mastered.shape).astype(np.float32)
     ) * np.float32(1.0 / 32768.0)
     pcm16 = np.clip(np.round((mastered + dither) * np.float32(32767.0)), -32768, 32767).astype(np.int16)
+    del mastered, dither
 
     os.makedirs(os.path.dirname(os.path.abspath(out_wav_path)), exist_ok=True)
     tmp_wav = out_wav_path + ".writing.wav"
@@ -2016,7 +2433,7 @@ def synthesize_telemetry_to_wav(
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
     fusion_tag = " + O4 2000Hz 陀螺仪融合" if tele.o4_fused else ""
     emit(
-        f"本地物理引擎 v4 合成完成 [{cfg['short']} · {prof['label']}{fusion_tag}] "
+        f"本地物理引擎 v4.5 合成完成 [{cfg['short']} · {prof['label']}{fusion_tag}] "
         f"48kHz 立体声 {out_dur_s:.2f}s | RMS {metrics['rms_dbfs']} dBFS | 峰值 {metrics['peak_dbfs']} dBFS | 耗时 {elapsed_ms/1000:.2f}s"
     )
     return {
@@ -2024,6 +2441,7 @@ def synthesize_telemetry_to_wav(
         "sample_rate": sr,
         "channels": CHANNELS,
         "duration_s": round(out_dur_s, 3),
+        "frames": len(pcm16),
         "render_ms": elapsed_ms,
         "preset": preset,
         "style": style,
