@@ -437,6 +437,183 @@ def _smooth_1d(x: np.ndarray, win_samples: int) -> np.ndarray:
     return np.convolve(xp, k, mode="valid")
 
 
+def _fft_zero_phase_fir_1d(x: np.ndarray, h: np.ndarray) -> np.ndarray:
+    """Apply symmetric odd-length FIR filter h to 1D array x with exact zero phase (edge-padded)."""
+    n = len(x)
+    m = len(h)
+    half = m // 2
+    if n <= 1 or m <= 1:
+        return x.copy()
+    xp = np.pad(x, (half, half), mode="edge")
+    if n <= 2048 or m <= 33:
+        return np.convolve(xp, h, mode="valid")[:n]
+    nfft = 1 << int(math.ceil(math.log2(len(xp) + m - 1)))
+    y = np.fft.irfft(np.fft.rfft(xp, nfft) * np.fft.rfft(h, nfft), nfft)
+    return y[m - 1 : m - 1 + n]
+
+
+def resample_antialiased(
+    t_src: np.ndarray,
+    y_src: np.ndarray,
+    t_dst: np.ndarray,
+    fs_dst: float,
+    cutoff_hz: Optional[float] = None,
+    taps: Optional[int] = None,
+) -> np.ndarray:
+    """
+    Anti-aliased zero-phase resampling from possibly non-uniform high-rate signal (t_src, y_src)
+    onto target timestamps t_dst at rate fs_dst, using a pure-NumPy Kaiser-windowed sinc FIR.
+    Prevents high-frequency frame vibration (200-500 Hz) from aliasing into 14-95 Hz propwash band.
+    """
+    t_s = np.asarray(t_src, dtype=np.float64)
+    y_arr = np.asarray(y_src, dtype=np.float64)
+    t_d = np.asarray(t_dst, dtype=np.float64)
+    is_1d = y_arr.ndim == 1
+    y2 = y_arr[:, None] if is_1d else y_arr
+
+    if len(t_s) < 4 or len(t_d) == 0:
+        out = np.stack([np.interp(t_d, t_s, y2[:, c]) for c in range(y2.shape[1])], axis=1)
+        return out[:, 0] if is_1d else out
+
+    dts = np.diff(t_s)
+    valid_dts = dts[(dts > 1e-6) & (dts < 0.05)]
+    med_dt = float(np.median(valid_dts)) if len(valid_dts) else float(np.median(dts[dts > 0]))
+    fs_src = (1.0 / med_dt) if med_dt > 1e-6 else float(fs_dst)
+
+    fc = float(cutoff_hz) if (cutoff_hz is not None and cutoff_hz > 0) else (0.43 * float(fs_dst))
+    # Only apply anti-aliasing FIR when source Nyquist meaningfully exceeds cutoff
+    if fs_src <= max(fs_dst * 1.15, fc * 2.15):
+        out = np.stack([np.interp(t_d, t_s, y2[:, c]) for c in range(y2.shape[1])], axis=1)
+        return out[:, 0] if is_1d else out
+
+    fs_work = min(max(fs_src, fs_dst * 2.0), 2500.0)
+    if taps is None:
+        # Transition width ~0.18*fc -> Kaiser(beta=8.0) achieves >75 dB stopband attenuation
+        auto_taps = int(round(5.5 * fs_work / max(fc, 10.0))) | 1
+        k_len = max(129, min(513, auto_taps))
+    else:
+        k_len = max(31, int(taps) | 1)
+
+    pad_s = max(0.20, (k_len / fs_work) * 1.5)
+    t_lo = max(float(t_s[0]), float(np.min(t_d)) - pad_s)
+    t_hi = min(float(t_s[-1]), float(np.max(t_d)) + pad_s)
+    if t_hi <= t_lo + (4.0 / fs_work):
+        out = np.stack([np.interp(t_d, t_s, y2[:, c]) for c in range(y2.shape[1])], axis=1)
+        return out[:, 0] if is_1d else out
+
+    # Slice relevant source interval for speed on preview clips
+    i0 = max(0, int(np.searchsorted(t_s, t_lo, side="left")) - 2)
+    i1 = min(len(t_s), int(np.searchsorted(t_s, t_hi, side="right")) + 2)
+    t_sub = t_s[i0:i1]
+    y_sub = y2[i0:i1]
+
+    t_uni = np.arange(t_lo, t_hi + 0.5 / fs_work, 1.0 / fs_work, dtype=np.float64)
+    n_idx = np.arange(k_len, dtype=np.float64) - 0.5 * (k_len - 1)
+    h = (2.0 * fc / fs_work) * np.sinc(2.0 * fc / fs_work * n_idx)
+    h *= np.kaiser(k_len, 8.0)
+    h /= np.sum(h)
+
+    out_cols = []
+    for c in range(y2.shape[1]):
+        u = np.interp(t_uni, t_sub, y_sub[:, c])
+        u_filt = _fft_zero_phase_fir_1d(u, h)
+        out_cols.append(np.interp(t_d, t_uni, u_filt))
+    out = np.stack(out_cols, axis=1)
+    return out[:, 0] if is_1d else out
+
+
+def fit_o4_to_body_rotation(
+    w_o4: np.ndarray,
+    ref_body: np.ndarray,
+    normalize_axes: bool = True,
+) -> Tuple[np.ndarray, float]:
+    """
+    Fit a proper 3x3 orthogonal rotation matrix R (det=+1) mapping O4 IMU frame to
+    Betaflight body frame [Roll (+right), Pitch (+nose-down), Yaw (+left/CCW)]:
+        W_body = W_o4 @ R
+    When fitting against sticks (different per-axis gain), normalize_axes=True strips
+    rate gains before orthogonal Procrustes SVD and evaluates directional confidence.
+    Returns (R, confidence in [0, 1]).
+    """
+    A = np.asarray(w_o4, dtype=np.float64)
+    B = np.asarray(ref_body, dtype=np.float64)
+    if A.ndim != 2 or B.ndim != 2 or A.shape != B.shape or A.shape[1] != 3 or len(A) < 40:
+        return np.eye(3, dtype=np.float64), 0.0
+
+    A0 = A - np.mean(A, axis=0, keepdims=True)
+    B0 = B - np.mean(B, axis=0, keepdims=True)
+
+    if normalize_axes:
+        # Robust per-axis scaling so stick rates do not distort the rotation matrix
+        a_norm = float(np.sqrt(np.mean(np.sum(A0 * A0, axis=1))))
+        if a_norm < 1e-6:
+            return np.eye(3, dtype=np.float64), 0.0
+        A_fit = A0 / a_norm
+
+        b_std = np.std(B0, axis=0)
+        active_axes = b_std > max(1e-4, 0.08 * float(np.max(b_std)))
+        if int(np.sum(active_axes)) < 2:
+            # Need at least 2 excited body axes to determine unique 3D rotation
+            return np.eye(3, dtype=np.float64), 0.0
+        b_scale = np.where(active_axes, b_std, 1.0)
+        B_fit = np.where(active_axes[None, :], B0 / b_scale[None, :], 0.0)
+    else:
+        A_fit = A0
+        B_fit = B0
+        active_axes = np.std(B0, axis=0) > 1e-4
+
+    # First-pass Procrustes SVD (proper rotation det=+1)
+    H = A_fit.T @ B_fit
+    U, svals, Vt = np.linalg.svd(H)
+    D = np.eye(3, dtype=np.float64)
+    if float(np.linalg.det(U @ Vt)) < 0.0:
+        D[-1, -1] = -1.0
+    R = U @ D @ Vt
+
+    # Iterative refinement for stick-to-gyro fitting: re-estimate per-axis linear rate gains
+    # using current R, then re-solve orthogonal Procrustes with gain-matched body rates
+    if normalize_axes:
+        for _ in range(3):
+            pred = A0 @ R
+            B_matched = np.zeros_like(B0)
+            for c in range(3):
+                if not active_axes[c]:
+                    continue
+                denom = float(np.dot(B0[:, c], B0[:, c]))
+                if denom > 1e-12:
+                    g_c = max(0.0, float(np.dot(pred[:, c], B0[:, c]) / denom))
+                    B_matched[:, c] = B0[:, c] * g_c
+            if float(np.linalg.norm(B_matched)) < 1e-9:
+                break
+            H = A0.T @ B_matched
+            U, svals, Vt = np.linalg.svd(H)
+            D = np.eye(3, dtype=np.float64)
+            if float(np.linalg.det(U @ Vt)) < 0.0:
+                D[-1, -1] = -1.0
+            R = U @ D @ Vt
+
+    # Evaluate directional correlation on active axes
+    rot_A = A0 @ R
+    corrs = []
+    for c in range(3):
+        if not active_axes[c]:
+            continue
+        na = float(np.linalg.norm(rot_A[:, c]))
+        nb = float(np.linalg.norm(B0[:, c]))
+        if na > 1e-9 and nb > 1e-9:
+            corrs.append(float(np.dot(rot_A[:, c], B0[:, c]) / (na * nb)))
+    if len(corrs) < 2:
+        return np.eye(3, dtype=np.float64), 0.0
+
+    mean_r = float(np.mean(corrs))
+    min_r = float(np.min(corrs))
+    # Reject ill-conditioned or flipped fits; smoothly ramp confidence
+    if min_r < 0.25 or mean_r < 0.45:
+        return np.eye(3, dtype=np.float64), 0.0
+    conf = float(np.clip((mean_r - 0.40) / 0.40, 0.0, 1.0))
+    return R, conf
+
+
 def _asymmetric_smooth(x: np.ndarray, fs: float, tau_up: float, tau_down: float) -> np.ndarray:
     a_up = 1.0 - math.exp(-1.0 / max(1e-4, tau_up * fs))
     a_dn = 1.0 - math.exp(-1.0 / max(1e-4, tau_down * fs))
@@ -541,7 +718,8 @@ def telemetry_from_bbl(
     valid_mask = _build_valid_mask_for_gaps(t_abs, getattr(bbl_data, "gap_intervals", None))
 
     m_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.motor_norm[:, c]) for c in range(4)], axis=1)
-    g_raw = np.stack([np.interp(t_abs, bbl_data.t_s, bbl_data.gyro_dps[:, c]) for c in range(3)], axis=1)
+    # Anti-aliased downsample of BBL gyro (e.g. 500 Hz -> 250 Hz, cutoff 108 Hz)
+    g_raw = resample_antialiased(bbl_data.t_s, bbl_data.gyro_dps, t_abs, fs_ctrl, cutoff_hz=108.0)
     m_raw *= valid_mask[:, None]
     g_raw *= valid_mask[:, None]
 
@@ -796,7 +974,9 @@ def telemetry_from_flylog(
     )
 
     o4_fused = False
-    gyro_dps = np.stack([roll * 320.0, pitch * 320.0, yaw * 240.0], axis=1)
+    # Unified Betaflight body frame: [Roll (+right), Pitch (+nose-down), Yaw (+left/CCW)]
+    # Note: EdgeTX rud/yaw stick is +right, so body Yaw = -yaw.
+    gyro_dps = np.stack([roll * 320.0, pitch * 320.0, -yaw * 240.0], axis=1)
     o4_hf_jitter = np.zeros_like(t_abs)
     o4_acc_env = np.zeros_like(t_abs)
 
@@ -808,24 +988,53 @@ def telemetry_from_flylog(
         valid_mask = (t_query >= t_o4[0]) & (t_query <= t_o4[-1])
         if np.mean(valid_mask) >= 0.25 and len(t_o4) > 100:
             o4_fused = True
-            w_res = np.stack(
-                [np.interp(np.clip(t_query, t_o4[0], t_o4[-1]), t_o4, w_o4[:, c]) for c in range(3)],
-                axis=1,
-            )
+            # P0-01: Zero-phase anti-aliased downsample (2000 Hz -> 250 Hz, cutoff 108 Hz)
+            # eliminates frame vibration folding (200-500 Hz) into 14-95 Hz propwash band!
+            t_q_clip = np.clip(t_query, t_o4[0], t_o4[-1])
+            w_res_raw = resample_antialiased(t_o4, w_o4, t_q_clip, fs_ctrl, cutoff_hz=108.0)
+
+            # P0-02: Rotate O4 camera IMU axes into unified Betaflight body frame [Roll, Pitch, Yaw]
+            R_o4 = o4_fusion.get("R_o4_to_body")
+            rot_conf = float(o4_fusion.get("rot_confidence", 0.0))
+            if R_o4 is not None:
+                R_mat = np.asarray(R_o4, dtype=np.float64)
+                if R_mat.shape != (3, 3) or not np.all(np.isfinite(R_mat)):
+                    R_mat = np.eye(3, dtype=np.float64)
+                    rot_conf = 0.0
+            else:
+                # Fit orthogonal rotation directly on overlapping window if caller did not pass R
+                ov = valid_mask
+                if int(np.sum(ov)) >= 60:
+                    w_sm_fit = np.stack([_smooth_1d(w_res_raw[ov, c], int(0.05 * fs_ctrl)) for c in range(3)], axis=1)
+                    st_body = np.stack([roll[ov], pitch[ov], -yaw[ov]], axis=1)
+                    R_mat, rot_conf = fit_o4_to_body_rotation(w_sm_fit, st_body, normalize_axes=True)
+                else:
+                    R_mat, rot_conf = np.eye(3, dtype=np.float64), 0.0
+
+            w_res_body = w_res_raw @ R_mat
             vm = _smooth_1d(valid_mask.astype(np.float64), int(0.15 * fs_ctrl))
-            gyro_dps = w_res * vm[:, None] + gyro_dps * (1.0 - vm[:, None])
-            o4_hf_jitter = _bandpass_rms_ctrl(w_res, fs_ctrl, 14.0, 95.0, env_win_s=0.060) * vm
-            w_acc = np.linalg.norm(np.gradient(w_res, 1.0 / fs_ctrl, axis=0), axis=1)
+
+            # Directional fusion weighted by rotation confidence; rotation-invariant vibration always active!
+            dir_w = vm * rot_conf
+            gyro_dps = w_res_body * dir_w[:, None] + gyro_dps * (1.0 - dir_w[:, None])
+
+            # Rotation-invariant 14-95 Hz aerodynamic propwash jitter & angular acceleration
+            o4_hf_jitter = _bandpass_rms_ctrl(w_res_raw, fs_ctrl, 14.0, 95.0, env_win_s=0.060) * vm
+            w_acc = np.linalg.norm(np.gradient(w_res_raw, 1.0 / fs_ctrl, axis=0), axis=1)
             o4_acc_env = _smooth_1d(w_acc, int(0.065 * fs_ctrl)) * vm
 
-            w_hp = w_res - np.stack([_smooth_1d(w_res[:, c], int(0.12 * fs_ctrl)) for c in range(3)], axis=1)
-            gx = np.clip(w_hp[:, 0] / 380.0, -0.14, 0.14) * vm * in_flight
-            gy = np.clip(w_hp[:, 1] / 380.0, -0.14, 0.14) * vm * in_flight
-            gz = np.clip(w_hp[:, 2] / 340.0, -0.11, 0.11) * vm * in_flight
-            m_virt[:, 0] += -gx + gy - gz
-            m_virt[:, 1] += -gx - gy + gz
-            m_virt[:, 2] += gx + gy + gz
-            m_virt[:, 3] += gx - gy - gz
+            if rot_conf > 0.15:
+                w_hp = w_res_body - np.stack(
+                    [_smooth_1d(w_res_body[:, c], int(0.12 * fs_ctrl)) for c in range(3)], axis=1
+                )
+                # Body Roll (+right), Pitch (+nose-down), Yaw (+left -> negate to match +right y_eff)
+                gx = np.clip(w_hp[:, 0] / 380.0, -0.14, 0.14) * dir_w * in_flight
+                gy = np.clip(w_hp[:, 1] / 380.0, -0.14, 0.14) * dir_w * in_flight
+                gz = np.clip(-w_hp[:, 2] / 340.0, -0.11, 0.11) * dir_w * in_flight
+                m_virt[:, 0] += -gx + gy - gz
+                m_virt[:, 1] += -gx - gy + gz
+                m_virt[:, 2] += gx + gy + gz
+                m_virt[:, 3] += gx - gy - gz
 
     m_virt = np.clip(m_virt, 0.0, 1.0)
     m_smooth = _asymmetric_smooth(m_virt, fs_ctrl, cfg["motor_tau_up"], cfg["motor_tau_down"])
@@ -849,11 +1058,13 @@ def telemetry_from_flylog(
     stick_jerk = np.sqrt(d_roll * d_roll + d_pitch * d_pitch + d_yaw * d_yaw)
 
     if o4_fused:
+        # Calibrated against anti-aliased 2000->250 Hz O4 angular rate (no HF vibration aliasing):
+        # Smooth hover stays below soft gate (0.25); sharp turns/dives match BBL propwash P90/P95.
         pw_raw = (
-            0.42 * np.clip(o4_hf_jitter / 22.5, 0.0, 1.30)
-            + 0.30 * np.clip(o4_acc_env / 960.0, 0.0, 1.30)
+            0.42 * np.clip(o4_hf_jitter / 2.35, 0.0, 1.35)
+            + 0.32 * np.clip(o4_acc_env / 640.0, 0.0, 1.35)
             + 0.24 * punch
-            + 0.12 * np.clip(stick_jerk / 0.28, 0.0, 1.0)
+            + 0.14 * np.clip(stick_jerk / 0.28, 0.0, 1.0)
             + 0.10 * curr_load
         ) * in_flight
     else:
@@ -893,19 +1104,89 @@ def telemetry_from_flylog(
 
 
 # ---------------------------------------------------------------------------
-# Fast Pure-NumPy float32 DSP Building Blocks
+# Fast Pure-NumPy float32 DSP Building Blocks (Exact-Ratio Upsampling + COLA)
 # ---------------------------------------------------------------------------
 
-def _upsample_ctrl_f32(arr_ctrl: np.ndarray, n_audio: int) -> np.ndarray:
+_OLA_CACHE: Dict[Tuple[int, int], Tuple[np.ndarray, np.float32, np.ndarray, np.ndarray]] = {}
+_RATIO_FRAC_CACHE: Dict[int, np.ndarray] = {}
+
+
+def _get_ola_constants(nfft: int, sr: int) -> Tuple[np.ndarray, np.float32, np.ndarray, np.ndarray]:
+    """Cached periodic Hann window (exact COLA), normalization scalar, freqs, and log2(freqs)."""
+    key = (nfft, sr)
+    cached = _OLA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    hop = nfft // 4
+    win = np.hanning(nfft + 1)[:-1].astype(np.float32)
+    ola_norm = np.float32(float(np.sum(win * win)) / float(hop))
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr).astype(np.float32)
+    log_f = np.log2(np.maximum(freqs, np.float32(20.0))).astype(np.float32)
+    res = (win, ola_norm, freqs, log_f)
+    _OLA_CACHE[key] = res
+    return res
+
+
+def _upsample_ctrl_f32(
+    arr_ctrl: np.ndarray,
+    n_audio: int,
+    fs_ctrl: Optional[float] = 250.0,
+    sr_audio: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """
+    Time-accurate, low-memory linear upsampling from control rate to audio rate.
+    Uses block-broadcast fixed integer ratio (e.g. 48000/250 = 192, 48000/200 = 240)
+    to eliminate the ~4 ms end-stretch and avoid huge float64/int64 index arrays.
+    """
     m = len(arr_ctrl)
+    if n_audio <= 0:
+        return np.zeros(0, dtype=np.float32)
     if m <= 1:
         return np.full(n_audio, float(arr_ctrl[0]) if m else 0.0, dtype=np.float32)
-    pos = np.linspace(0.0, m - 1.0, n_audio, dtype=np.float64)
-    i0 = np.floor(pos).astype(np.int64)
-    i1 = np.minimum(i0 + 1, m - 1)
-    frac = (pos - i0).astype(np.float32)
+
     a32 = np.asarray(arr_ctrl, dtype=np.float32)
-    return a32[i0] * (1.0 - frac) + a32[i1] * frac
+    out = np.empty(n_audio, dtype=np.float32)
+
+    # Fast exact integer ratio path (e.g. 192x for 250 Hz, 240x for 200 Hz)
+    if fs_ctrl is not None and fs_ctrl > 0.0:
+        ratio_f = float(sr_audio) / float(fs_ctrl)
+        ratio = int(round(ratio_f))
+        if ratio >= 2 and abs(ratio_f - ratio) < 1e-6:
+            frac = _RATIO_FRAC_CACHE.get(ratio)
+            if frac is None:
+                frac = (np.arange(ratio, dtype=np.float32) / np.float32(ratio))
+                _RATIO_FRAC_CACHE[ratio] = frac
+            n_segs = min(m - 1, (n_audio + ratio - 1) // ratio)
+            batch_segs = max(256, 262144 // ratio)
+            for s0 in range(0, n_segs, batch_segs):
+                s1 = min(n_segs, s0 + batch_segs)
+                a0 = a32[s0:s1, None]
+                da = (a32[s0 + 1 : s1 + 1] - a32[s0:s1])[:, None]
+                blk = a0 + da * frac[None, :]
+                flat = blk.reshape(-1)
+                o0 = s0 * ratio
+                o1 = min(n_audio, o0 + len(flat))
+                out[o0:o1] = flat[: o1 - o0]
+            filled = n_segs * ratio
+            if filled < n_audio:
+                out[filled:] = a32[min(n_segs, m - 1)]
+            return out
+
+    # Generic chunked path (for arbitrary fs_ctrl or non-integer rate noise modulation)
+    step = (float(fs_ctrl) / float(sr_audio)) if (fs_ctrl is not None and fs_ctrl > 0.0) else (
+        float(m - 1) / max(1.0, float(n_audio - 1))
+    )
+    chunk_n = 262144
+    max_idx = m - 1
+    for o0 in range(0, n_audio, chunk_n):
+        o1 = min(n_audio, o0 + chunk_n)
+        pos = np.arange(o0, o1, dtype=np.float64) * step
+        np.clip(pos, 0.0, float(max_idx), out=pos)
+        i0 = pos.astype(np.int64)
+        i1 = np.minimum(i0 + 1, max_idx)
+        frac = (pos - i0).astype(np.float32)
+        out[o0:o1] = a32[i0] + (a32[i1] - a32[i0]) * frac
+    return out
 
 
 def _lowrate_bandlimited_noise_f32(
@@ -919,7 +1200,7 @@ def _lowrate_bandlimited_noise_f32(
     fs_low = max(400.0, f_hi * 4.5)
     n_low = max(64, int(math.ceil(n_audio * fs_low / float(sr_audio))) + 2)
     nfft = 1 << int(math.ceil(math.log2(n_low)))
-    w = rng.standard_normal(n_low)
+    w = rng.standard_normal(n_low, dtype=np.float32)
     W = np.fft.rfft(w, nfft)
     freqs = np.fft.rfftfreq(nfft, 1.0 / fs_low)
     lo = 1.0 / np.sqrt(1.0 + (f_lo / np.maximum(freqs, 1e-6)) ** 6) if f_lo > 0 else np.ones_like(freqs)
@@ -927,45 +1208,42 @@ def _lowrate_bandlimited_noise_f32(
     slope = np.power(np.maximum(freqs, 4.0) / 30.0, slope_db_per_oct / 6.0206) if slope_db_per_oct != 0.0 else 1.0
     H = lo * hi * slope
     H[0] = 0.0
-    y_low = np.fft.irfft(W * H, nfft)[:n_low]
+    y_low = np.fft.irfft(W * H, nfft)[:n_low].astype(np.float32)
     std = float(np.std(y_low))
     if std > 1e-9:
-        y_low /= std
-    return _upsample_ctrl_f32(y_low, n_audio)
+        y_low /= np.float32(std)
+    return _upsample_ctrl_f32(y_low, n_audio, fs_ctrl=fs_low, sr_audio=sr_audio)
 
 
 def _block_fft_filter_f32(x: np.ndarray, sr: int, gain_fn: Callable[[np.ndarray], np.ndarray]) -> np.ndarray:
-    """Zero-phase block Overlap-Add FFT filter in float32 (N=2048, hop=512, 4-phase vectorized)."""
+    """Zero-phase block Overlap-Add FFT filter in float32 (N=2048, hop=512, periodic Hann COLA)."""
     is_1d = x.ndim == 1
     x2 = x[:, None] if is_1d else x
     n_samples, n_ch = x2.shape
 
     nfft = 2048
     hop = 512
-    win = np.hanning(nfft).astype(np.float32)
-    ola_norm = np.float32(float(np.sum(win * win)) / float(hop))
-
-    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
-    H = gain_fn(freqs).astype(np.float32)
+    win, ola_norm, freqs, _ = _get_ola_constants(nfft, sr)
+    H = gain_fn(freqs.astype(np.float64)).astype(np.float32)
 
     pad_l = nfft
     n_frames = (n_samples + pad_l + hop - 1) // hop + 2
     total_len = (n_frames - 1) * hop + nfft
     pad_r = total_len - pad_l - n_samples
 
-    x_pad = np.pad(x2.astype(np.float32, copy=False), ((pad_l, pad_r), (0, 0)), mode="constant")
-    out_pad = np.zeros_like(x_pad, dtype=np.float32)
-
+    out = np.empty((n_samples, n_ch), dtype=np.float32)
     batch_sz = 512
-    ar_nfft = np.arange(nfft)[None, :]
+    inv_norm = np.float32(1.0 / float(ola_norm))
+
     for c in range(n_ch):
-        xc = x_pad[:, c]
-        oc = out_pad[:, c]
+        xc = np.pad(x2[:, c].astype(np.float32, copy=False), (pad_l, pad_r), mode="constant")
+        oc = np.zeros(total_len, dtype=np.float32)
+        frames_view = np.lib.stride_tricks.sliding_window_view(xc, nfft)[::hop]
         for b0 in range(0, n_frames, batch_sz):
             b1 = min(n_frames, b0 + batch_sz)
-            starts = (np.arange(b0, b1) * hop)[:, None]
-            frames = xc[starts + ar_nfft] * win[None, :]
-            recon = np.fft.irfft(np.fft.rfft(frames, axis=1) * H[None, :], n=nfft, axis=1).astype(np.float32) * win[None, :]
+            frames = frames_view[b0:b1] * win[None, :]
+            recon = np.fft.irfft(np.fft.rfft(frames, axis=1) * H[None, :], n=nfft, axis=1).astype(np.float32)
+            recon *= win[None, :]
             for ph in range(4):
                 idxs = np.arange(ph, b1 - b0, 4)
                 if len(idxs) == 0:
@@ -973,153 +1251,214 @@ def _block_fft_filter_f32(x: np.ndarray, sr: int, gain_fn: Callable[[np.ndarray]
                 st0 = (b0 + ph) * hop
                 ed0 = st0 + len(idxs) * nfft
                 oc[st0:ed0] += recon[idxs].reshape(-1)
+        np.multiply(oc[pad_l : pad_l + n_samples], inv_norm, out=out[:, c])
+        del xc, oc, frames_view
 
-    res = out_pad[pad_l : pad_l + n_samples] / ola_norm
-    return res[:, 0] if is_1d else res
+    return out[:, 0] if is_1d else out
 
 
-def _ola_aero_comb_and_accents_f32(
+def _render_single_motor_comb_and_pulse_f32(
+    m_idx: int,
     rng: np.random.Generator,
     n_samples: int,
     sr: int,
-    motor_bpf_ctrl: np.ndarray,   # (M, 4) per-motor BPF Hz
-    motor_amp_ctrl: np.ndarray,   # (M, 4) per-motor breathing amplitude
-    motor_chop_list: List[np.ndarray],  # 4 x (N,) per-motor blade-pass chop envelopes
-    motor_pan_gains: List[Tuple[float, float]],  # 4 x (gL, gR)
-    load_ctrl: np.ndarray,
+    fs_ctrl: float,
+    m_ctrl: np.ndarray,
+    rpm_c: np.ndarray,
+    amp_base_c: np.ndarray,
     pw_ctrl: np.ndarray,
-    punch_ctrl: np.ndarray,
-    air_ctrl: np.ndarray,
-    cfg: Dict,
-    tun: Dict[str, float],
+    f_pw_frames: np.ndarray,
+    ctrl_pos_frames: np.ndarray,
+    ctrl_idx: np.ndarray,
+    motor_pan: float,
+    pan_gains: Tuple[float, float],
+    blades: float,
+    crisp: float,
+    pw_knob: float,
+    pw_w: List[float],
+    eff_comb_w: np.ndarray,
+    harm_muls: np.ndarray,
+    q_eff: np.float32,
+    comb_acc: np.ndarray,
+    pulse_acc: np.ndarray,
+    blade_chop_avg: np.ndarray,
 ) -> np.ndarray:
     """
-    Unified High-Resolution (N=2048, hop=512 -> 23.4 Hz bin resolution) Physical Aero Engine:
-      - Layer 1A (Aero-Resonant Comb Hero): 4 independent cyclostationary turbulence streams
-        sculpted in real time by per-motor 0.5x + 1x..6x BPF Gaussian resonator combs.
-        Produces authentic physical spinning-propeller air resonance with razor-sharp RPM pitch
-        tracking, rich 4-motor beating, and ZERO pure-sine synth/organ whistle!
-      - Layer 2 (Accent, 0% capable): High-passed silky high-speed blade-tip air rush
-      - Layer 3 (Gated Accent, 0% capable): Threshold-gated vortex-ring propwash & punch impulse
+    Render a single motor's blade-pass pulse core AND its Aero-Resonant Comb stream in one scoped
+    call so all per-motor full-length arrays are freed immediately before moving to the next motor.
+    Returns f_bpf_m (per-frame BPF Hz) for average BPF tracking.
     """
     nfft = 2048
-    hop = 512  # 4-phase exact COLA
-    win = np.hanning(nfft).astype(np.float32)
-    ola_norm = np.float32(float(np.sum(win * win)) / float(hop))
+    hop = 512
+    win, _, freqs, _ = _get_ola_constants(nfft, sr)
+    f_row = freqs[None, :]
+    sub_rolloff = (freqs / np.sqrt(freqs * freqs + np.float32(85.0 * 85.0)))[None, :]
 
     pad_l = nfft
-    n_frames = (n_samples + pad_l + hop - 1) // hop + 2
+    n_frames = len(ctrl_pos_frames)
     total_len = (n_frames - 1) * hop + nfft
     pad_r = total_len - pad_l - n_samples
 
-    frame_centers = np.arange(n_frames) * hop + (nfft // 2) - pad_l
-    ctrl_pos = np.clip(frame_centers / max(1.0, float(n_samples - 1)), 0.0, 1.0) * (len(load_ctrl) - 1)
-    ctrl_idx = np.arange(len(load_ctrl), dtype=np.float64)
+    bpf_ctrl_m = rpm_c * blades / 60.0
+    f_bpf_m = np.interp(ctrl_pos_frames, ctrl_idx, bpf_ctrl_m).astype(np.float32)
+    f_amp_m = np.interp(ctrl_pos_frames, ctrl_idx, amp_base_c).astype(np.float32)
 
-    f_bpf4 = np.stack([np.interp(ctrl_pos, ctrl_idx, motor_bpf_ctrl[:, c]) for c in range(4)], axis=1).astype(np.float32)
-    f_amp4 = np.stack([np.interp(ctrl_pos, ctrl_idx, motor_amp_ctrl[:, c]) for c in range(4)], axis=1).astype(np.float32)
-    f_bpf_avg = np.mean(f_bpf4, axis=1)
-    f_load = np.interp(ctrl_pos, ctrl_idx, load_ctrl).astype(np.float32)
-    f_pw = np.interp(ctrl_pos, ctrl_idx, pw_ctrl).astype(np.float32)
-    f_punch = np.interp(ctrl_pos, ctrl_idx, punch_ctrl).astype(np.float32)
-    f_air = np.interp(ctrl_pos, ctrl_idx, air_ctrl).astype(np.float32)
+    flight_gate = np.clip((m_ctrl - 0.04) / 0.18, 0.0, 1.0)
+    core_env_c = amp_base_c * (0.08 + 0.92 * (flight_gate * flight_gate))
+    jitter_c = 0.0055 + 0.0040 * m_ctrl + 0.016 * pw_ctrl * (0.25 + 0.75 * pw_knob)
+    am_depth_c = 0.14 + 0.12 * m_ctrl + 0.22 * pw_ctrl * pw_knob
 
-    freqs = np.fft.rfftfreq(nfft, 1.0 / sr).astype(np.float32)  # (1025,)
-    log_f = np.log2(np.maximum(freqs, np.float32(20.0)))
+    shaft_hz_s = _upsample_ctrl_f32(rpm_c / 60.0, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+    jitter_s = _upsample_ctrl_f32(jitter_c, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+    fm_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 8.0, 95.0, slope_db_per_oct=-1.6)
+    # In-place FM shaft frequency
+    fm_turb *= jitter_s
+    fm_turb += np.float32(1.0)
+    shaft_hz_s *= fm_turb
+    del jitter_s, fm_turb
 
-    comb_w = np.asarray(cfg["comb_weights"], dtype=np.float32)  # [0.5x, 1x, 2x, 3x, 4x, 5x, 6x]
-    harm_muls = np.asarray([0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
-    base_q = float(cfg["comb_q"])
-    crisp = float(tun["motor_crispness"])
+    two_pi_over_sr = 2.0 * math.pi / float(sr)
+    phi0 = float(rng.uniform(0.0, 2.0 * math.pi))
+    phase_shaft64 = phi0 + np.cumsum(shaft_hz_s.astype(np.float64) * two_pi_over_sr)
+    del shaft_hz_s
+    phase_shaft = np.mod(phase_shaft64, 2.0 * math.pi).astype(np.float32)
+    phase_bpf = np.mod(phase_shaft64 * blades, 2.0 * math.pi).astype(np.float32)
+    del phase_shaft64
+
+    # Cyclostationary blade chop envelope -> feed Layer 1A immediately and accumulate 0.25x average
+    c_bpf = np.cos(phase_bpf)
+    chop_m = np.float32(0.5) + np.float32(0.5) * c_bpf
+    chop_m *= chop_m
+    blade_chop_avg += np.float32(0.25) * chop_m
+
+    # --- Layer 1B: Organic blade-pass pulse core ---
+    s1 = np.sin(phase_bpf)
+    del phase_bpf
+    s2 = np.float32(2.0) * s1 * c_bpf
+    c2 = np.float32(2.0) * c_bpf * c_bpf - np.float32(1.0)
+    s3 = s2 * c_bpf + c2 * s1
+    s4 = np.float32(2.0) * s2 * c2
+    s5 = s4 * c_bpf + (np.float32(2.0) * c2 * c2 - np.float32(1.0)) * s1
+    del c_bpf, c2
+
+    load_s = _upsample_ctrl_f32(m_ctrl, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+    hi_mul = (np.float32(0.45) + np.float32(0.55) * load_s) * np.float32(0.35 + 0.85 * crisp)
+    del load_s
+
+    sig = np.float32(pw_w[0]) * np.sin(phase_shaft)
+    del phase_shaft
+    sig += np.float32(pw_w[1]) * s1
+    sig += (np.float32(pw_w[2]) * s2 + np.float32(pw_w[3]) * s3 + np.float32(pw_w[4]) * s4 + np.float32(pw_w[5]) * s5) * hi_mul
+    del s1, s2, s3, s4, s5, hi_mul
+
+    am_depth_s = _upsample_ctrl_f32(am_depth_c, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+    am_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 6.0, 80.0, slope_db_per_oct=-1.6)
+    am_turb *= am_depth_s
+    am_turb += np.float32(1.0)
+    np.clip(am_turb, np.float32(0.45), np.float32(1.60), out=am_turb)
+    del am_depth_s
+    core_env_s = _upsample_ctrl_f32(core_env_c, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+    sig *= core_env_s
+    sig *= am_turb
+    del core_env_s, am_turb
+
+    gL, gR = np.float32(pan_gains[0]), np.float32(pan_gains[1])
+    itd_samples = abs(motor_pan) * 10.0
+    if motor_pan >= 0:
+        pulse_acc[:, 0] += _apply_fractional_delay_f32(sig * gL, itd_samples)
+        pulse_acc[:, 1] += sig * gR
+    else:
+        pulse_acc[:, 0] += sig * gL
+        pulse_acc[:, 1] += _apply_fractional_delay_f32(sig * gR, itd_samples)
+    del sig
+
+    # --- Layer 1A: Cyclostationary Aero-Resonant Comb for this motor ---
+    raw_w = rng.standard_normal(n_samples, dtype=np.float32)
+    chop_m *= np.float32(0.62)
+    chop_m += np.float32(0.58)
+    raw_w *= chop_m
+    del chop_m
+    exc_pad = np.pad(raw_w, (pad_l, pad_r), mode="constant")
+    del raw_w
+
+    frames_view = np.lib.stride_tricks.sliding_window_view(exc_pad, nfft)[::hop]
+    m_out = np.zeros(total_len, dtype=np.float32)
+    batch_sz = 256
+
+    for b0 in range(0, n_frames, batch_sz):
+        b1 = min(n_frames, b0 + batch_sz)
+        frames = frames_view[b0:b1] * win[None, :]
+        F_in = np.fft.rfft(frames, axis=1)
+
+        bpf_b = np.maximum(f_bpf_m[b0:b1], np.float32(110.0))[:, None]
+        amp_b = f_amp_m[b0:b1][:, None]
+        pw_b = f_pw_frames[b0:b1][:, None]
+        bw_scale = (np.float32(1.0) + np.float32(0.45 * pw_knob) * pw_b) / q_eff
+
+        H_comb = np.zeros((b1 - b0, len(freqs)), dtype=np.float32)
+        for h_idx in range(len(harm_muls)):
+            fc = bpf_b * harm_muls[h_idx]
+            sigma = np.maximum(np.float32(18.0), fc * bw_scale)
+            norm_h = eff_comb_w[h_idx] * np.sqrt(np.float32(65.0) / sigma)
+            z = (f_row - fc) / sigma
+            H_comb += norm_h * np.exp(np.float32(-0.5) * (z * z))
+
+        H_comb *= sub_rolloff
+        H_comb[:, 0] = 0.0
+        H_comb *= amp_b
+
+        recon = np.fft.irfft(F_in * H_comb, n=nfft, axis=1).astype(np.float32)
+        recon *= win[None, :]
+        for ph in range(4):
+            idxs = np.arange(ph, b1 - b0, 4)
+            if len(idxs) == 0:
+                continue
+            st0 = (b0 + ph) * hop
+            ed0 = st0 + len(idxs) * nfft
+            m_out[st0:ed0] += recon[idxs].reshape(-1)
+
+    comb_acc[:, 0] += m_out * gL
+    comb_acc[:, 1] += m_out * gR
+    del exc_pad, frames_view, m_out
+    return f_bpf_m
+
+
+def _ola_accents_f32(
+    rng: np.random.Generator,
+    n_samples: int,
+    sr: int,
+    fs_ctrl: float,
+    f_bpf_avg: np.ndarray,
+    f_pw: np.ndarray,
+    f_punch: np.ndarray,
+    f_air: np.ndarray,
+    load_ctrl: np.ndarray,
+    blade_chop_avg: np.ndarray,
+    cfg: Dict,
+    tun: Dict[str, float],
+    out_mix: np.ndarray,
+) -> None:
+    """
+    Layer 2 (Silky High-Air) + Layer 3 (Gated Propwash) accumulated directly into out_mix (in-place).
+    Uses sliding_window_view and periodic Hann COLA for low peak memory.
+    """
     air_knob = float(tun["air_whoosh"])
     pw_knob = float(tun["propwash_rip"])
-    sw = float(tun["stereo_width"])
-    body_knob = float(tun["body_thickness"])
-
-    # Tighter Q when crisp is higher -> sharper pitch focus; wider softer Q when crisp is lower -> velvety whoosh
-    q_eff = np.float32(base_q * (0.74 + 0.72 * crisp))
-
-    # Static upper-harmonic brightness tilt controlled by crispness
-    crisp_harm_tilt = np.asarray(
-        [
-            0.70 + 0.45 * body_knob,      # 0.5x shaft
-            1.00,                          # 1x BPF
-            0.55 + 0.72 * crisp,           # 2x BPF
-            0.35 + 0.95 * crisp,           # 3x BPF
-            0.22 + 1.05 * crisp,           # 4x BPF
-            0.15 + 1.05 * crisp,           # 5x BPF
-            0.10 + 1.00 * crisp,           # 6x BPF
-        ],
-        dtype=np.float32,
-    )
-    eff_comb_w = comb_w * crisp_harm_tilt
-
-    # --- Layer 1A: 4 Independent Motors through Real-Time BPF Harmonic Comb ---
-    out_comb = np.zeros((total_len, 2), dtype=np.float32)
-    batch_sz = 256
-    ar_nfft = np.arange(nfft)[None, :]
-    f_row = freqs[None, :]  # (1, 1025)
-
-    for m_idx in range(4):
-        # Cyclostationary excitation: white turbulence modulated gently by spinning blade-pass envelope
-        raw_w = rng.standard_normal(n_samples).astype(np.float32)
-        chop_m = motor_chop_list[m_idx]
-        exc = raw_w * (np.float32(0.58) + np.float32(0.62) * chop_m)
-        exc_pad = np.pad(exc, (pad_l, pad_r), mode="constant")
-        del raw_w, exc
-
-        gL, gR = np.float32(motor_pan_gains[m_idx][0]), np.float32(motor_pan_gains[m_idx][1])
-        m_out = np.zeros(total_len, dtype=np.float32)
-
-        for b0 in range(0, n_frames, batch_sz):
-            b1 = min(n_frames, b0 + batch_sz)
-            starts = (np.arange(b0, b1) * hop)[:, None]
-            frames = exc_pad[starts + ar_nfft] * win[None, :]
-            F_in = np.fft.rfft(frames, axis=1)
-
-            bpf_b = np.maximum(f_bpf4[b0:b1, m_idx], np.float32(110.0))[:, None]
-            amp_b = f_amp4[b0:b1, m_idx][:, None]
-            pw_b = f_pw[b0:b1][:, None]
-
-            # Slight resonant broadening under heavy propwash (authentic turbulent wake spread!)
-            bw_scale = (np.float32(1.0) + np.float32(0.45 * pw_knob) * pw_b) / q_eff
-
-            H_comb = np.zeros((b1 - b0, len(freqs)), dtype=np.float32)
-            for h_idx in range(len(harm_muls)):
-                fc = bpf_b * harm_muls[h_idx]
-                # Narrow physical bandwidth (min 20 Hz at idle, scales cleanly with Q*fc in flight)
-                sigma = np.maximum(np.float32(18.0), fc * bw_scale)
-                # Normalize peak height by 1/sqrt(sigma) so perceived energy stays consistent across RPM!
-                norm_h = eff_comb_w[h_idx] * np.sqrt(np.float32(65.0) / sigma)
-                z = (f_row - fc) / sigma
-                H_comb += norm_h * np.exp(np.float32(-0.5) * (z * z))
-
-            # Mildly attenuate sub-90 Hz rumble inside comb
-            H_comb *= (freqs / np.sqrt(freqs * freqs + np.float32(85.0 * 85.0)))[None, :]
-            H_comb[:, 0] = 0.0
-            H_comb *= amp_b
-
-            recon = np.fft.irfft(F_in * H_comb, n=nfft, axis=1).astype(np.float32) * win[None, :]
-            for ph in range(4):
-                idxs = np.arange(ph, b1 - b0, 4)
-                if len(idxs) == 0:
-                    continue
-                st0 = (b0 + ph) * hop
-                ed0 = st0 + len(idxs) * nfft
-                m_out[st0:ed0] += recon[idxs].reshape(-1)
-
-        out_comb[:, 0] += m_out * gL
-        out_comb[:, 1] += m_out * gR
-        del exc_pad, m_out
-
-    comb_sig = (out_comb[pad_l : pad_l + n_samples] / ola_norm) * np.float32(0.54)
-    del out_comb
-
-    # --- Layer 2 & 3 (Optional Clean Accents: Silky High-Air + Gated Propwash) ---
     need_air = air_knob > 0.005
     need_pw = pw_knob > 0.005
     if not need_air and not need_pw:
-        return comb_sig
+        return
+
+    nfft = 2048
+    hop = 512
+    win, ola_norm, freqs, log_f = _get_ola_constants(nfft, sr)
+    inv_norm = np.float32(1.0 / float(ola_norm))
+    pad_l = nfft
+    n_frames = len(f_bpf_avg)
+    total_len = (n_frames - 1) * hop + nfft
+
+    sw = float(tun["stereo_width"])
+    body_knob = float(tun["body_thickness"])
 
     side_mix = np.float32(0.14 + 0.24 * sw)
     mid_mix = np.float32(math.sqrt(max(0.2, 1.0 - float(side_mix) ** 2)))
@@ -1128,6 +1467,7 @@ def _ola_aero_comb_and_accents_f32(
     n_s2 = rng.standard_normal(total_len, dtype=np.float32)
     src_L = n_mid * mid_mix + n_s1 * side_mix
     src_R = n_mid * mid_mix + n_s2 * side_mix
+    del n_mid, n_s1, n_s2
 
     air_hpf = float(cfg["air_hpf_hz"])
     H_air_edges = (
@@ -1160,11 +1500,13 @@ def _ola_aero_comb_and_accents_f32(
     pw_gain = np.float32(0.55 * pw_knob)
     punch_gain = np.float32((0.12 + 0.18 * body_knob) * (0.35 + 0.65 * pw_knob))
 
+    views = (
+        np.lib.stride_tricks.sliding_window_view(src_L, nfft)[::hop],
+        np.lib.stride_tricks.sliding_window_view(src_R, nfft)[::hop],
+    )
+    batch_sz = 256
     for b0 in range(0, n_frames, batch_sz):
         b1 = min(n_frames, b0 + batch_sz)
-        starts = (np.arange(b0, b1) * hop)[:, None]
-        idx_mat = starts + ar_nfft
-
         bpf_b = np.maximum(f_bpf_avg[b0:b1], np.float32(140.0))[:, None]
         pw_b = f_pw[b0:b1][:, None]
         punch_b = f_punch[b0:b1][:, None]
@@ -1187,10 +1529,11 @@ def _ola_aero_comb_and_accents_f32(
         if need_pw:
             H_pwp = (pw_b * pw_gain) * H_pw[None, :] + (punch_b * punch_gain) * H_punch[None, :]
 
-        for ch, s_arr in enumerate((src_L, src_R)):
-            fr_s = np.fft.rfft(s_arr[idx_mat] * win[None, :], axis=1)
+        for ch in range(2):
+            fr_s = np.fft.rfft(views[ch][b0:b1] * win[None, :], axis=1)
             if H_a is not None:
-                rec_a = np.fft.irfft(fr_s * H_a, n=nfft, axis=1).astype(np.float32) * win[None, :]
+                rec_a = np.fft.irfft(fr_s * H_a, n=nfft, axis=1).astype(np.float32)
+                rec_a *= win[None, :]
                 oa = out_air[:, ch]
                 for ph in range(4):
                     idxs = np.arange(ph, b1 - b0, 4)
@@ -1200,7 +1543,8 @@ def _ola_aero_comb_and_accents_f32(
                     ed0 = st0 + len(idxs) * nfft
                     oa[st0:ed0] += rec_a[idxs].reshape(-1)
             if H_pwp is not None:
-                rec_p = np.fft.irfft(fr_s * H_pwp, n=nfft, axis=1).astype(np.float32) * win[None, :]
+                rec_p = np.fft.irfft(fr_s * H_pwp, n=nfft, axis=1).astype(np.float32)
+                rec_p *= win[None, :]
                 op = out_pw[:, ch]
                 for ph in range(4):
                     idxs = np.arange(ph, b1 - b0, 4)
@@ -1210,35 +1554,39 @@ def _ola_aero_comb_and_accents_f32(
                     ed0 = st0 + len(idxs) * nfft
                     op[st0:ed0] += rec_p[idxs].reshape(-1)
 
-    blade_chop_avg = np.float32(0.25) * (motor_chop_list[0] + motor_chop_list[1] + motor_chop_list[2] + motor_chop_list[3])
-    res = comb_sig
+    del src_L, src_R, views
 
     if out_air is not None:
-        air_sig = out_air[pad_l : pad_l + n_samples] / ola_norm
-        load_s = _upsample_ctrl_f32(load_ctrl, n_samples)
-        air_env = (np.float32(0.03) + np.float32(0.97) * np.power(np.maximum(load_s, np.float32(0.0)), np.float32(1.30))) * (
-            np.float32(0.75) + np.float32(0.35) * blade_chop_avg
-        )
-        res = res + air_sig * (air_env * np.float32(0.30))[:, None]
+        air_sig = out_air[pad_l : pad_l + n_samples]
+        air_sig *= inv_norm
+        load_s = _upsample_ctrl_f32(load_ctrl, n_samples, fs_ctrl=fs_ctrl, sr_audio=sr)
+        air_env = (np.float32(0.03) + np.float32(0.97) * np.power(np.maximum(load_s, np.float32(0.0)), np.float32(1.30)))
+        air_env *= np.float32(0.75) + np.float32(0.35) * blade_chop_avg
+        air_env *= np.float32(0.30)
+        del load_s
+        out_mix[:, 0] += air_sig[:, 0] * air_env
+        out_mix[:, 1] += air_sig[:, 1] * air_env
+        del out_air, air_sig, air_env
 
     if out_pw is not None:
-        pw_sig = out_pw[pad_l : pad_l + n_samples] / ola_norm
-        flut_L = np.clip(
-            0.30 + 1.15 * np.abs(_lowrate_bandlimited_noise_f32(rng, n_samples, sr, 26.0, 74.0, -1.0)),
-            0.08,
-            2.4,
-        ).astype(np.float32)
-        flut_R = np.clip(
-            0.30 + 1.15 * np.abs(_lowrate_bandlimited_noise_f32(rng, n_samples, sr, 24.0, 70.0, -1.0)),
-            0.08,
-            2.4,
-        ).astype(np.float32)
-        pw_chop = np.float32(0.65) + np.float32(0.60) * blade_chop_avg
-        pw_sig[:, 0] *= flut_L * pw_chop * np.float32(0.34)
-        pw_sig[:, 1] *= flut_R * pw_chop * np.float32(0.34)
-        res = res + pw_sig
+        pw_sig = out_pw[pad_l : pad_l + n_samples]
+        pw_sig *= inv_norm
+        flut_L = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 26.0, 74.0, -1.0)
+        np.abs(flut_L, out=flut_L)
+        flut_L *= np.float32(1.15)
+        flut_L += np.float32(0.30)
+        np.clip(flut_L, np.float32(0.08), np.float32(2.4), out=flut_L)
 
-    return res
+        flut_R = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 24.0, 70.0, -1.0)
+        np.abs(flut_R, out=flut_R)
+        flut_R *= np.float32(1.15)
+        flut_R += np.float32(0.30)
+        np.clip(flut_R, np.float32(0.08), np.float32(2.4), out=flut_R)
+
+        pw_chop = (np.float32(0.65) + np.float32(0.60) * blade_chop_avg) * np.float32(0.34)
+        out_mix[:, 0] += pw_sig[:, 0] * flut_L * pw_chop
+        out_mix[:, 1] += pw_sig[:, 1] * flut_R * pw_chop
+        del out_pw, pw_sig, flut_L, flut_R, pw_chop
 
 
 def _build_body_deharsh_eq(
@@ -1370,8 +1718,9 @@ def _cinematic_master_chain_f32(
         up_gain = np.power(thresh / np.maximum(env, 0.015), 0.32 * up_strength)
         gain_blk[below] = np.minimum(up_gain[below], 1.85)
     gain_blk = np.clip(gain_blk, 0.32, 1.85)
-    gain_full = _upsample_ctrl_f32(gain_blk, len(x))
+    gain_full = _upsample_ctrl_f32(gain_blk, len(x), fs_ctrl=200.0, sr_audio=sr)
     x *= gain_full[:, None]
+    del gain_full
 
     # 3) Exact preview window trim
     if trim_len_n is not None:
@@ -1474,118 +1823,118 @@ def synthesize_telemetry_to_wav(
     amp_exp = 0.58 + 1.08 * breath
     punch_amp_w = 0.08 + 0.38 * breath
 
-    n_ctrl = len(tele.t_s)
-    motor_bpf_ctrl = np.zeros((n_ctrl, 4), dtype=np.float64)
-    motor_amp_ctrl = np.zeros((n_ctrl, 4), dtype=np.float64)
-    motor_chop_list: List[np.ndarray] = []
+    nfft_ola = 2048
+    hop_ola = 512
+    _, ola_norm, _, _ = _get_ola_constants(nfft_ola, sr)
+    pad_l = nfft_ola
+    n_frames = (n_samples + pad_l + hop_ola - 1) // hop_ola + 2
+    total_len = (n_frames - 1) * hop_ola + nfft_ola
 
-    pulse_L = np.zeros(n_samples, dtype=np.float32)
-    pulse_R = np.zeros(n_samples, dtype=np.float32)
+    # Exact time-mapped frame centers -> control-grid positions (no 4 ms stretch)
+    frame_centers = np.arange(n_frames, dtype=np.float64) * hop_ola + (nfft_ola // 2) - pad_l
+    ctrl_pos_frames = np.clip(frame_centers * (tele.fs_ctrl / float(sr)), 0.0, float(len(tele.t_s) - 1))
+    ctrl_idx = np.arange(len(tele.t_s), dtype=np.float64)
 
-    two_pi_over_sr = 2.0 * math.pi / float(sr)
+    f_pw_frames = np.interp(ctrl_pos_frames, ctrl_idx, tele.propwash).astype(np.float32)
+    f_punch_frames = np.interp(ctrl_pos_frames, ctrl_idx, tele.punch).astype(np.float32)
+    f_air_frames = np.interp(ctrl_pos_frames, ctrl_idx, tele.airflow).astype(np.float32)
+
+    body_knob = float(tun["body_thickness"])
+    comb_w = np.asarray(cfg["comb_weights"], dtype=np.float32)
+    harm_muls = np.asarray([0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
+    q_eff = np.float32(float(cfg["comb_q"]) * (0.74 + 0.72 * crisp))
+    crisp_harm_tilt = np.asarray(
+        [
+            0.70 + 0.45 * body_knob,
+            1.00,
+            0.55 + 0.72 * crisp,
+            0.35 + 0.95 * crisp,
+            0.22 + 1.05 * crisp,
+            0.15 + 1.05 * crisp,
+            0.10 + 1.00 * crisp,
+        ],
+        dtype=np.float32,
+    )
+    eff_comb_w = comb_w * crisp_harm_tilt
 
     # -----------------------------------------------------------------------
-    # Layer 1B: Subtle Organic Blade-Pass Core + Per-Motor Phase/Chop Envelopes
-    # (Kept subordinate to Layer 1A Aero-Comb so it locks crispness without sounding like a sine organ!)
+    # Layer 1A (Aero-Resonant Comb) + Layer 1B (Blade-Pass Core):
+    # Rendered motor-by-motor so per-motor full-length arrays are freed immediately!
     # -----------------------------------------------------------------------
+    comb_acc = np.zeros((total_len, 2), dtype=np.float32)
+    pulse_acc = np.zeros((n_samples, 2), dtype=np.float32)
+    blade_chop_avg = np.zeros(n_samples, dtype=np.float32)
+    f_bpf_sum = np.zeros(n_frames, dtype=np.float32)
+
     for m_idx in range(4):
         m_ctrl = np.clip(tele.motor_norm[:, m_idx], 0.0, 1.0)
         if tele.rpm_mech is not None:
-            # Real eRPM already contains per-motor speed variance; keep only subtle micro-detune
             rpm_c = np.maximum(rpm_idle * 0.65, tele.rpm_mech[:, m_idx] * pitch_scale) * (1.0 + 0.15 * detune[m_idx])
         else:
             rpm_c = (rpm_idle + (rpm_max - rpm_idle) * np.power(m_ctrl, rpm_curve)) * tele.vbat_scale * (1.0 + detune[m_idx])
-        motor_bpf_ctrl[:, m_idx] = rpm_c * blades / 60.0
-
         amp_base_c = amp_floor + (1.0 - amp_floor) * np.power(m_ctrl, amp_exp) + punch_amp_w * tele.punch
-        motor_amp_ctrl[:, m_idx] = amp_base_c
 
-        # Suppress pure tonal core deeply during idle so idle is 90% organic spinning-air comb (zero beep!)
-        flight_gate = np.clip((m_ctrl - 0.04) / 0.18, 0.0, 1.0)
-        core_env_c = amp_base_c * (0.08 + 0.92 * (flight_gate * flight_gate))
-        jitter_c = 0.0055 + 0.0040 * m_ctrl + 0.016 * tele.propwash * (0.25 + 0.75 * pw_knob)
-        am_depth_c = 0.14 + 0.12 * m_ctrl + 0.22 * tele.propwash * pw_knob
-
-        shaft_hz_s = _upsample_ctrl_f32(rpm_c / 60.0, n_samples)
-        jitter_s = _upsample_ctrl_f32(jitter_c, n_samples)
-        am_depth_s = _upsample_ctrl_f32(am_depth_c, n_samples)
-        core_env_s = _upsample_ctrl_f32(core_env_c, n_samples)
-        load_s = _upsample_ctrl_f32(m_ctrl, n_samples)
-
-        # Organic turbulent phase & amplitude micro-wander broadens discrete lines naturally
-        fm_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 8.0, 95.0, slope_db_per_oct=-1.6)
-        am_turb = _lowrate_bandlimited_noise_f32(rng, n_samples, sr, 6.0, 80.0, slope_db_per_oct=-1.6)
-        inst_shaft = shaft_hz_s * (np.float32(1.0) + jitter_s * fm_turb)
-
-        phi0 = float(rng.uniform(0.0, 2.0 * math.pi))
-        phase_shaft64 = phi0 + np.cumsum(inst_shaft.astype(np.float64) * two_pi_over_sr)
-        phase_shaft = np.mod(phase_shaft64, 2.0 * math.pi).astype(np.float32)
-        phase_bpf = np.mod(phase_shaft64 * blades, 2.0 * math.pi).astype(np.float32)
-        del phase_shaft64
-
-        # Cyclostationary blade chop envelope fed into Layer 1A Aero-Resonant Comb
-        c_bpf = np.cos(phase_bpf)
-        chop_h = np.float32(0.5) + np.float32(0.5) * c_bpf
-        motor_chop_list.append((chop_h * chop_h).astype(np.float32))
-
-        # Soft blade-pass harmonic pulse core (adds crisp bite & pitch definition)
-        s1 = np.sin(phase_bpf)
-        s2 = np.float32(2.0) * s1 * c_bpf
-        c2 = np.float32(2.0) * c_bpf * c_bpf - np.float32(1.0)
-        s3 = s2 * c_bpf + c2 * s1
-        c3 = c2 * c_bpf - s2 * s1
-        s4 = np.float32(2.0) * s2 * c2
-        s5 = s4 * c_bpf + (np.float32(2.0) * c2 * c2 - np.float32(1.0)) * s1
-
-        hi_mul = np.float32(0.35 + 0.85 * crisp) * (np.float32(0.45) + np.float32(0.55) * load_s)
-        sig = (
-            np.float32(pw_w[0]) * np.sin(phase_shaft)
-            + np.float32(pw_w[1]) * s1
-            + np.float32(pw_w[2]) * hi_mul * s2
-            + np.float32(pw_w[3]) * hi_mul * s3
-            + np.float32(pw_w[4]) * hi_mul * s4
-            + np.float32(pw_w[5]) * hi_mul * s5
+        f_bpf_m = _render_single_motor_comb_and_pulse_f32(
+            m_idx=m_idx,
+            rng=rng,
+            n_samples=n_samples,
+            sr=sr,
+            fs_ctrl=tele.fs_ctrl,
+            m_ctrl=m_ctrl,
+            rpm_c=rpm_c,
+            amp_base_c=amp_base_c,
+            pw_ctrl=tele.propwash,
+            f_pw_frames=f_pw_frames,
+            ctrl_pos_frames=ctrl_pos_frames,
+            ctrl_idx=ctrl_idx,
+            motor_pan=motor_pans[m_idx],
+            pan_gains=motor_pan_gains[m_idx],
+            blades=blades,
+            crisp=crisp,
+            pw_knob=pw_knob,
+            pw_w=pw_w,
+            eff_comb_w=eff_comb_w,
+            harm_muls=harm_muls,
+            q_eff=q_eff,
+            comb_acc=comb_acc,
+            pulse_acc=pulse_acc,
+            blade_chop_avg=blade_chop_avg,
         )
-        am_mod = np.clip(np.float32(1.0) + am_depth_s * am_turb, np.float32(0.45), np.float32(1.60))
-        sig *= core_env_s * am_mod
+        f_bpf_sum += f_bpf_m
 
-        pan = motor_pans[m_idx]
-        gL, gR = np.float32(motor_pan_gains[m_idx][0]), np.float32(motor_pan_gains[m_idx][1])
-        itd_samples = abs(pan) * 10.0
-        if pan >= 0:
-            pulse_L += _apply_fractional_delay_f32(sig * gL, itd_samples)
-            pulse_R += sig * gR
-        else:
-            pulse_L += sig * gL
-            pulse_R += _apply_fractional_delay_f32(sig * gR, itd_samples)
+    f_bpf_avg = f_bpf_sum * np.float32(0.25)
+    del f_bpf_sum
 
-    # Balance between Aero-Resonant Comb (primary realistic spinning-air tone) and Pulse Core
-    # Kept intentionally subordinate so smooth cruise NEVER sounds like a pure-sine whistle/organ!
+    mix = comb_acc[pad_l : pad_l + n_samples].copy()
+    del comb_acc
+    mix *= np.float32(0.54 / float(ola_norm))
+
+    # Add subordinate blade-pass core in place
     core_mix_gain = np.float32(0.015 + 0.072 * crisp)
-    pulse_core = np.stack([pulse_L, pulse_R], axis=1) * core_mix_gain
-    del pulse_L, pulse_R
+    pulse_acc *= core_mix_gain
+    mix += pulse_acc
+    del pulse_acc
 
     # -----------------------------------------------------------------------
-    # Layer 1A (Aero-Resonant Comb Hero) + Layer 2 (Silky Air) + Layer 3 (Gated Propwash)
+    # Layer 2 (Silky High-Air) + Layer 3 (Gated Propwash) accumulated in place
     # -----------------------------------------------------------------------
     load_ctrl_avg = np.mean(tele.motor_norm, axis=1)
-    aero_comb_and_accents = _ola_aero_comb_and_accents_f32(
-        rng,
-        n_samples,
-        sr,
-        motor_bpf_ctrl,
-        motor_amp_ctrl,
-        motor_chop_list,
-        motor_pan_gains,
-        load_ctrl_avg,
-        tele.propwash,
-        tele.punch,
-        tele.airflow,
-        cfg,
-        tun,
+    _ola_accents_f32(
+        rng=rng,
+        n_samples=n_samples,
+        sr=sr,
+        fs_ctrl=tele.fs_ctrl,
+        f_bpf_avg=f_bpf_avg,
+        f_pw=f_pw_frames,
+        f_punch=f_punch_frames,
+        f_air=f_air_frames,
+        load_ctrl=load_ctrl_avg,
+        blade_chop_avg=blade_chop_avg,
+        cfg=cfg,
+        tun=tun,
+        out_mix=mix,
     )
-
-    mix = aero_comb_and_accents + pulse_core
+    del blade_chop_avg
 
     # -----------------------------------------------------------------------
     # Layer 4: Acoustic Body Contour + Dedicated 2.2-6.5 kHz De-Harsh Sculptor
@@ -1600,23 +1949,30 @@ def synthesize_telemetry_to_wav(
     # Layer 5: Healthy Near-Field Stereo Field + Subtle Attitude Motion Pan
     # -----------------------------------------------------------------------
     shift_c = np.clip((tele.gyro_dps[:, 0] * 0.72 + tele.gyro_dps[:, 2] * 0.28) / 620.0, -0.24, 0.24) * sw
-    shift_s = _upsample_ctrl_f32(shift_c, n_samples)
+    shift_s = _upsample_ctrl_f32(shift_c, n_samples, fs_ctrl=tele.fs_ctrl, sr_audio=sr)
     mid = np.float32(0.5) * (mix[:, 0] + mix[:, 1])
     side = np.float32(0.5) * (mix[:, 0] - mix[:, 1]) * np.float32(sw * 1.45)
+    del mix
     stereo_L = mid * (np.float32(1.0) - np.float32(0.36) * shift_s) + side
     stereo_R = mid * (np.float32(1.0) + np.float32(0.36) * shift_s) - side
+    del mid, side, shift_s
 
     if sw > 0.02:
         r_g = np.float32(0.065 * sw)
-        refl_L = r_g * _apply_fractional_delay_f32(stereo_R, 0.0014 * sr)
-        refl_R = r_g * _apply_fractional_delay_f32(stereo_L, 0.0018 * sr)
-        stereo = np.stack([stereo_L + refl_L, stereo_R + refl_R], axis=1)
-    else:
-        stereo = np.stack([stereo_L, stereo_R], axis=1)
+        refl_L = _apply_fractional_delay_f32(stereo_R, 0.0014 * sr)
+        refl_L *= r_g
+        refl_R = _apply_fractional_delay_f32(stereo_L, 0.0018 * sr)
+        refl_R *= r_g
+        stereo_L += refl_L
+        stereo_R += refl_R
+        del refl_L, refl_R
+    stereo = np.stack([stereo_L, stereo_R], axis=1)
+    del stereo_L, stereo_R
 
     if tele.valid_mask is not None and np.any(tele.valid_mask < 0.999):
-        vm_s = _upsample_ctrl_f32(tele.valid_mask, n_samples)
+        vm_s = _upsample_ctrl_f32(tele.valid_mask, n_samples, fs_ctrl=tele.fs_ctrl, sr_audio=sr)
         stereo *= vm_s[:, None]
+        del vm_s
 
     # -----------------------------------------------------------------------
     # Layer 6: Throttle-Breathing Master Chain + Exact Window Trim

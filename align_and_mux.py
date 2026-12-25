@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from bbl_parser import BBLData, parse_bbl
-from audio_synth import parse_flylog_ext
+from audio_synth import fit_o4_to_body_rotation, parse_flylog_ext, resample_antialiased
 
 _EXEC_CACHE: Dict[str, str] = {}
 _EXEC_CACHE_LOCK = threading.Lock()
@@ -542,7 +542,7 @@ def align_bbl_to_o4(
     dt = 1.0 / fs
     grid_o4 = np.arange(0.0, t_o4[-1], dt)
     grid_bbl = np.arange(0.0, t_bbl[-1], dt)
-    wo = _smooth3(np.stack([np.interp(grid_o4, t_o4, w_o4[:, c]) for c in range(3)], axis=1), 9)
+    wo = _smooth3(resample_antialiased(t_o4, w_o4, grid_o4, fs, cutoff_hz=210.0), 9)
     wb = _smooth3(np.stack([np.interp(grid_bbl, t_bbl, g_bbl[:, c]) for c in range(3)], axis=1), 9)
     gap_intervals = getattr(bbl_data, "gap_intervals", None) or []
     if gap_intervals:
@@ -675,7 +675,7 @@ def align_flylog_to_o4(
     mp4_path: Union[str, Sequence[str]],
     log_path: str,
     cache_dir: str,
-    response_comp_ms: float = 20.0,
+    response_comp_ms: float = 12.0,
     return_o4_omega: bool = False,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict:
@@ -689,16 +689,17 @@ def align_flylog_to_o4(
     t_o4, w_o4, o4_total_dur = _load_o4_omega_sequence(mp4_paths, cache_dir, emit)
 
     t_log, cols = parse_flylog(log_path)
-    sticks = cols[:, 1:4]  # [yaw, pitch, roll]
+    # Reorder & sign-normalize EdgeTX [yaw(+R), pitch(+F), roll(+R)] into unified Betaflight body frame:
+    # [Roll (+right), Pitch (+nose-down), Yaw (+left/CCW)]
+    sticks_body = np.stack([cols[:, 3], cols[:, 2], -cols[:, 1]], axis=1)
 
     fs = 100.0
     dt = 1.0 / fs
-    wo = _smooth3(
-        np.stack([np.interp(np.arange(0.0, t_o4[-1], dt), t_o4, w_o4[:, c]) for c in range(3)], axis=1),
-        5,
-    )
+    grid_o4 = np.arange(0.0, t_o4[-1], dt)
+    grid_log = np.arange(0.0, t_log[-1], dt)
+    wo = _smooth3(resample_antialiased(t_o4, w_o4, grid_o4, fs, cutoff_hz=40.0), 5)
     ws = _smooth3(
-        np.stack([np.interp(np.arange(0.0, t_log[-1], dt), t_log, sticks[:, c]) for c in range(3)], axis=1),
+        np.stack([np.interp(grid_log, t_log, sticks_body[:, c]) for c in range(3)], axis=1),
         5,
     )
 
@@ -733,10 +734,24 @@ def align_flylog_to_o4(
             f"3D对齐={tau_raw*1000:+.0f}ms，搜索范围=±{eff_max:.1f}s），疑似配对错误或非同一趟飞行"
         )
 
-    # Stick leads physical body angular velocity by ~20ms (ELRS + RC smoothing + inertia)
+    # Stick leads clean anti-aliased body angular velocity by ~11-12ms (ELRS + RC smoothing + inertia)
     tau_final = float(tau_raw + response_comp_ms / 1000.0)
+
+    # Fit proper orthogonal O4 -> Betaflight body rotation matrix on the accurately aligned overlap
+    k_rot = int(round(tau_raw * fs))
+    if k_rot >= 0:
+        Lr = min(len(wo), len(ws) - k_rot)
+        st_ov = ws[k_rot : k_rot + Lr]
+        o4_ov = wo[:Lr]
+    else:
+        kkr = -k_rot
+        Lr = min(len(wo) - kkr, len(ws))
+        st_ov = ws[:Lr]
+        o4_ov = wo[kkr : kkr + Lr]
+    R_o4_to_body, rot_conf = fit_o4_to_body_rotation(o4_ov, st_ov, normalize_axes=True)
+
     emit(
-        f"摇杆-陀螺仪 3D 对齐完成: 原始 {tau_raw*1000:+.1f} ms + 响应补偿 {response_comp_ms:+.0f} ms = {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f}"
+        f"摇杆-陀螺仪 3D 对齐完成: 原始 {tau_raw*1000:+.1f} ms + 响应补偿 {response_comp_ms:+.0f} ms = {tau_final*1000:+.1f} ms | 相关系数 r={r_3d:.3f} | O4坐标系校正置信度 {rot_conf*100:.0f}%"
     )
     res = {
         "method": "flylog_3d_stick",
@@ -745,6 +760,7 @@ def align_flylog_to_o4(
         "raw_offset_ms": round(tau_raw * 1000.0, 2),
         "response_comp_ms": response_comp_ms,
         "correlation": round(r_3d, 4),
+        "rot_confidence": round(rot_conf, 3),
         "drift_ppm": None,
         "max_residual_ms": None,
         "o4_duration_s": round(float(o4_total_dur), 3),
@@ -752,6 +768,7 @@ def align_flylog_to_o4(
     }
     if return_o4_omega:
         res["_o4_omega"] = (t_o4, w_o4)
+        res["_R_o4_to_body"] = R_o4_to_body
     return res
 
 

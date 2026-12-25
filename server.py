@@ -43,7 +43,7 @@ os.makedirs(PREVIEW_DIR, exist_ok=True)
 
 MAX_STORED_JOBS = 20
 MAX_PREVIEW_FILES = 6
-FIXED_RESPONSE_COMP_MS = 20.0
+FIXED_RESPONSE_COMP_MS = 12.0
 
 JOBS: Dict[str, Dict] = {}
 JOBS_LOCK = threading.Lock()
@@ -600,7 +600,14 @@ def _generate_preview_audio(body: Dict) -> Dict:
                     return_o4_omega=True,
                 )
                 t_o4, w_o4 = al.pop("_o4_omega")
-                o4_fusion = {"t_o4": t_o4, "w_o4": w_o4, "offset_s": al["offset_s"]}
+                R_o4 = al.pop("_R_o4_to_body", None)
+                o4_fusion = {
+                    "t_o4": t_o4,
+                    "w_o4": w_o4,
+                    "offset_s": al["offset_s"],
+                    "R_o4_to_body": R_o4,
+                    "rot_confidence": al.get("rot_confidence", 0.0),
+                }
             except Exception:
                 o4_fusion = None
 
@@ -785,7 +792,14 @@ def _run_pipeline_worker(job_id: str, payload: Dict):
                                 log_cb=log_cb,
                             )
                             t_o4, w_o4 = align_info.pop("_o4_omega")
-                            o4_fusion = {"t_o4": t_o4, "w_o4": w_o4, "offset_s": align_info["offset_s"]}
+                            R_o4 = align_info.pop("_R_o4_to_body", None)
+                            o4_fusion = {
+                                "t_o4": t_o4,
+                                "w_o4": w_o4,
+                                "offset_s": align_info["offset_s"],
+                                "R_o4_to_body": R_o4,
+                                "rot_confidence": align_info.get("rot_confidence", 0.0),
+                            }
                             _update_job(job_id, progress=round((base_pct + span_pct * 0.25) * 100, 1))
 
                             # 2) Synthesize 48 kHz Stereo WAV locally with O4 2000Hz gyro fusion
