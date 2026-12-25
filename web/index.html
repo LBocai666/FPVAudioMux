@@ -212,12 +212,13 @@
       outline-offset: 2px;
     }
 
-    /* Collapsible Tuning Drawer */
+    /* Collapsible Tuning Drawer (overflow visible so hover tooltips never clip) */
     .tuning-drawer {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
-      overflow: hidden;
+      overflow: visible;
+      position: relative;
     }
 
     .tuning-summary {
@@ -229,7 +230,11 @@
       justify-content: space-between;
       gap: 12px;
       user-select: none;
+      border-radius: var(--radius-md);
       transition: background-color 120ms var(--ease);
+    }
+    .tuning-drawer[open] .tuning-summary {
+      border-radius: var(--radius-md) var(--radius-md) 0 0;
     }
     .tuning-summary::-webkit-details-marker { display: none; }
     .tuning-summary:hover { background: rgba(255, 255, 255, 0.02); }
@@ -273,18 +278,21 @@
     }
 
     .tuning-body {
-      padding: 14px 16px 16px;
+      padding: 16px 16px 16px;
       border-top: 1px solid var(--border);
+      border-radius: 0 0 var(--radius-md) var(--radius-md);
       background: var(--bg);
       display: flex;
       flex-direction: column;
       gap: 14px;
+      overflow: visible;
     }
 
     .slider-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 14px 20px;
+      gap: 14px 18px;
+      overflow: visible;
     }
     @media (max-width: 820px) {
       .slider-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -294,24 +302,71 @@
     }
 
     .slider-item {
+      position: relative;
       display: flex;
       flex-direction: column;
       gap: 6px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.015);
+      border: 1px solid transparent;
+      transition: border-color 120ms var(--ease), background-color 120ms var(--ease);
+    }
+    .slider-item:hover,
+    .slider-item:focus-within {
+      background: var(--surface);
+      border-color: var(--border-strong);
+      z-index: 30;
     }
 
     .slider-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       font-size: 12px;
       color: var(--text-2);
+    }
+
+    .slider-label-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .slider-label-wrap label {
+      cursor: help;
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .tip-badge {
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      border: 1px solid var(--border-strong);
+      color: var(--text-3);
+      font-size: 10px;
+      font-family: var(--font-mono);
+      display: inline-grid;
+      place-items: center;
+      flex-shrink: 0;
+      transition: border-color 120ms var(--ease), color 120ms var(--ease);
+    }
+    .slider-item:hover .tip-badge,
+    .slider-item:focus-within .tip-badge {
+      border-color: var(--accent-border);
+      color: var(--accent);
     }
 
     .slider-val {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
-      color: var(--text);
+      color: var(--accent);
       font-size: 12px;
+      font-weight: 600;
+      flex-shrink: 0;
     }
 
     input[type="range"] {
@@ -319,6 +374,121 @@
       margin: 0;
       accent-color: var(--accent);
       cursor: pointer;
+    }
+
+    /* Rich Plain-Language Hover Tooltip Card */
+    .slider-tip {
+      position: absolute;
+      bottom: calc(100% + 10px);
+      width: 312px;
+      max-width: min(320px, 86vw);
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: #1c212c;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.56);
+      pointer-events: none;
+      opacity: 0;
+      visibility: hidden;
+      transition: opacity 110ms var(--ease), transform 110ms var(--ease), visibility 110ms var(--ease);
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-2);
+    }
+
+    .slider-tip::after {
+      content: "";
+      position: absolute;
+      top: 100%;
+      border: 6px solid transparent;
+      border-top-color: #1c212c;
+    }
+
+    .slider-item.tip-left .slider-tip { left: 0; transform: translateY(5px); }
+    .slider-item.tip-left .slider-tip::after { left: 22px; }
+
+    .slider-item.tip-mid .slider-tip { left: 50%; transform: translate(-50%, 5px); }
+    .slider-item.tip-mid .slider-tip::after { left: 50%; transform: translateX(-50%); }
+
+    .slider-item.tip-right .slider-tip { right: 0; transform: translateY(5px); }
+    .slider-item.tip-right .slider-tip::after { right: 22px; }
+
+    .slider-item:hover .slider-tip,
+    .slider-item:focus-within .slider-tip {
+      opacity: 1;
+      visibility: visible;
+    }
+    .slider-item.tip-left:hover .slider-tip,
+    .slider-item.tip-left:focus-within .slider-tip { transform: translateY(0); }
+    .slider-item.tip-mid:hover .slider-tip,
+    .slider-item.tip-mid:focus-within .slider-tip { transform: translate(-50%, 0); }
+    .slider-item.tip-right:hover .slider-tip,
+    .slider-item.tip-right:focus-within .slider-tip { transform: translateY(0); }
+
+    @media (max-width: 820px) {
+      .slider-item.tip-left .slider-tip,
+      .slider-item.tip-mid .slider-tip,
+      .slider-item.tip-right .slider-tip {
+        left: 0;
+        right: auto;
+        transform: translateY(5px);
+      }
+      .slider-item.tip-left:hover .slider-tip,
+      .slider-item.tip-mid:hover .slider-tip,
+      .slider-item.tip-right:hover .slider-tip,
+      .slider-item.tip-left:focus-within .slider-tip,
+      .slider-item.tip-mid:focus-within .slider-tip,
+      .slider-item.tip-right:focus-within .slider-tip {
+        transform: translateY(0);
+      }
+      .slider-item.tip-left .slider-tip::after,
+      .slider-item.tip-mid .slider-tip::after,
+      .slider-item.tip-right .slider-tip::after {
+        left: 22px;
+        right: auto;
+        transform: none;
+      }
+    }
+
+    .tip-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .tip-what {
+      color: var(--text);
+    }
+
+    .tip-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 11.5px;
+      color: var(--text-2);
+    }
+
+    .tip-tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+    .tip-tag.lr {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid var(--accent-border);
+    }
+    .tip-tag.rec {
+      background: var(--ok-soft);
+      color: var(--ok);
+      border: 1px solid var(--ok-border);
     }
 
     .tuning-foot {
@@ -545,6 +715,25 @@
       align-items: center;
       gap: 12px;
       flex-wrap: wrap;
+    }
+
+    .start-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .start-field input {
+      width: 96px;
+      padding: 5px 8px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      background: var(--bg);
+    }
+    .start-field input:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
     }
 
     .check-inline {
@@ -917,9 +1106,10 @@
         <label class="inline-field">
           听感风格
           <select id="styleSelect" onchange="onStyleChange()">
-            <option value="cinematic" selected>电影耐听（默认）</option>
+            <option value="cinematic" selected>电影引擎（默认）</option>
+            <option value="bgm_bed">BGM 氛围打底</option>
             <option value="realistic">真实机载（GoPro 感）</option>
-            <option value="aggressive">狂暴花飞冲击</option>
+            <option value="pure">极简纯净跟手</option>
           </select>
         </label>
       </div>
@@ -930,15 +1120,15 @@
       <summary class="tuning-summary">
         <div class="tuning-summary-left">
           <svg class="icon tuning-chevron" viewBox="0 0 24 24"><polyline points="9 6 15 12 9 18"/></svg>
-          <span class="tuning-title">高级调音微调</span>
+          <span class="tuning-title">自定义调音台（9 项核心参数）</span>
           <span class="tuning-modified-pill hidden" id="tuningModifiedPill">已微调</span>
-          <span class="tuning-style-desc" id="styleDesc">压低刺耳高频电调尖啸与乱风噪，突出扎实涵道共鸣与利落洗桨，出片或叠 BGM 俱佳</span>
+          <span class="tuning-style-desc" id="styleDesc">以真实灵动的高转速桨叶共鸣为主角，只点缀轻盈丝滑切风与干脆洗桨，耐听且极易贴合 BGM 剪辑</span>
         </div>
       </summary>
       <div class="tuning-body">
         <div class="slider-grid" id="tuningSliderGrid"></div>
         <div class="tuning-foot">
-          <span>所有参数实时作用于「在线试听」与「无损对齐合并」（统一输出 48 kHz / 16-bit 立体声 ALAC）</span>
+          <span>提示：鼠标悬停任意滑块即可查看详细大白话解释与视频创作建议 · 参数实时作用于试听与最终无损合成</span>
           <button type="button" class="btn btn-sm" onclick="resetTuningToStyle()">恢复当前风格默认</button>
         </div>
       </div>
@@ -1013,10 +1203,15 @@
           <div class="preview-controls">
             <button type="button" class="btn btn-accent" id="btnPreview" onclick="runPreview()">
               <svg class="icon" viewBox="0 0 24 24"><path d="M3 12h2l2-5 3 10 3-8 2 3h6"/></svg>
-              在线试听音效
+              极速试听 (20s)
             </button>
-            <label class="check-inline" title="默认快速渲染前 40 秒（约 4 秒完成），勾选后渲染完整飞行时长">
-              <input type="checkbox" id="chkPreviewFull" />
+            <label class="start-field" title="留空自动定位起飞后最活跃的 20 秒精华段；填入秒数（如 15）则从该秒起试听 20 秒">
+              起点
+              <input type="number" id="previewStart" min="0" step="1" placeholder="自动活跃段" />
+              秒
+            </label>
+            <label class="check-inline" title="默认极速渲染 20 秒活跃精华段（约 2 秒出声）；勾选后渲染完整飞行时长">
+              <input type="checkbox" id="chkPreviewFull" onchange="onPreviewFullToggle()" />
               全段试听
             </label>
           </div>
@@ -1119,6 +1314,7 @@
 
     function fmtSliderVal(meta, val) {
       if (meta.unit === '%') return Math.round(val * 100) + '%';
+      if (meta.unit === 'x') return Number(val).toFixed(2) + '×';
       if (meta.unit === 'dB') return (val > 0 ? '+' : '') + Number(val).toFixed(1) + ' dB';
       return String(val);
     }
@@ -1135,26 +1331,42 @@
       if (!audioSchema) return;
       const grid = document.getElementById('tuningSliderGrid');
       grid.innerHTML = '';
-      audioSchema.tuning_meta.forEach(meta => {
+      audioSchema.tuning_meta.forEach((meta, idx) => {
         const val = currentTuning[meta.key] ?? 0;
+        const colPos = idx % 3;
+        const alignCls = colPos === 0 ? 'tip-left' : (colPos === 1 ? 'tip-mid' : 'tip-right');
+
         const wrap = document.createElement('div');
-        wrap.className = 'slider-item';
+        wrap.className = 'slider-item ' + alignCls;
 
         const head = document.createElement('div');
         head.className = 'slider-head';
+
+        const lblWrap = document.createElement('div');
+        lblWrap.className = 'slider-label-wrap';
         const lbl = document.createElement('label');
         lbl.htmlFor = 'tun_' + meta.key;
         lbl.textContent = meta.label;
+        const qBadge = document.createElement('span');
+        qBadge.className = 'tip-badge';
+        qBadge.setAttribute('aria-hidden', 'true');
+        qBadge.textContent = '?';
+        lblWrap.appendChild(lbl);
+        lblWrap.appendChild(qBadge);
+
         const out = document.createElement('output');
         out.className = 'slider-val';
         out.id = 'tun_val_' + meta.key;
         out.textContent = fmtSliderVal(meta, val);
-        head.appendChild(lbl);
+
+        head.appendChild(lblWrap);
         head.appendChild(out);
 
+        const tipId = 'tip_' + meta.key;
         const inp = document.createElement('input');
         inp.type = 'range';
         inp.id = 'tun_' + meta.key;
+        inp.setAttribute('aria-describedby', tipId);
         inp.min = meta.min;
         inp.max = meta.max;
         inp.step = meta.step;
@@ -1166,11 +1378,62 @@
           updateTuningModifiedBadge();
         });
 
+        // Rich 3-part plain-language hover tooltip card
+        const tip = document.createElement('div');
+        tip.className = 'slider-tip';
+        tip.id = tipId;
+        tip.setAttribute('role', 'tooltip');
+
+        const tTitle = document.createElement('div');
+        tTitle.className = 'tip-title';
+        tTitle.textContent = meta.label;
+        const tWhat = document.createElement('div');
+        tWhat.className = 'tip-what';
+        tWhat.textContent = meta.what || '';
+
+        tip.appendChild(tTitle);
+        tip.appendChild(tWhat);
+
+        if (meta.left_right) {
+          const rLr = document.createElement('div');
+          rLr.className = 'tip-row';
+          const tagLr = document.createElement('span');
+          tagLr.className = 'tip-tag lr';
+          tagLr.textContent = '左右变化';
+          const txtLr = document.createElement('span');
+          txtLr.textContent = meta.left_right;
+          rLr.appendChild(tagLr);
+          rLr.appendChild(txtLr);
+          tip.appendChild(rLr);
+        }
+
+        if (meta.tip) {
+          const rRec = document.createElement('div');
+          rRec.className = 'tip-row';
+          const tagRec = document.createElement('span');
+          tagRec.className = 'tip-tag rec';
+          tagRec.textContent = '创作建议';
+          const txtRec = document.createElement('span');
+          txtRec.textContent = meta.tip;
+          rRec.appendChild(tagRec);
+          rRec.appendChild(txtRec);
+          tip.appendChild(rRec);
+        }
+
+        wrap.appendChild(tip);
         wrap.appendChild(head);
         wrap.appendChild(inp);
         grid.appendChild(wrap);
       });
       updateTuningModifiedBadge();
+    }
+
+    function onPreviewFullToggle() {
+      const full = document.getElementById('chkPreviewFull').checked;
+      document.getElementById('previewStart').disabled = full;
+      const btn = document.getElementById('btnPreview');
+      const iconSvg = '<svg class="icon" viewBox="0 0 24 24"><path d="M3 12h2l2-5 3 10 3-8 2 3h6"/></svg>';
+      btn.innerHTML = iconSvg + (full ? '全段试听音效' : '极速试听 (20s)');
     }
 
     function onStyleChange() {
@@ -1388,6 +1651,10 @@
       btn.disabled = true;
       btn.textContent = '正在本地合成试听...';
 
+      const full = document.getElementById('chkPreviewFull').checked;
+      const rawStart = document.getElementById('previewStart').value.trim();
+      const start_s = (!full && rawStart !== '' && !Number.isNaN(Number(rawStart))) ? Math.max(0, Number(rawStart)) : null;
+
       try {
         const res = await api('/api/preview-audio', {
           method: 'POST',
@@ -1399,8 +1666,9 @@
             preset: document.getElementById('presetSelect').value,
             style: document.getElementById('styleSelect').value,
             tuning: currentTuning,
-            full: document.getElementById('chkPreviewFull').checked,
-            max_duration_s: 40.0,
+            full,
+            start_s,
+            clip_duration_s: 20.0,
           }),
         });
 
@@ -1421,9 +1689,11 @@
         }
 
         const m = res.metrics || {};
-        const durTxt = res.is_partial
-          ? `试听前 ${res.duration_s.toFixed(1)}s / 全片 ${res.full_duration_s.toFixed(1)}s`
-          : `全段 ${res.duration_s.toFixed(1)}s`;
+        let durTxt = `全段 ${res.duration_s.toFixed(1)}s`;
+        if (res.is_partial) {
+          const prefix = res.auto_start ? '自动活跃段' : '自选片段';
+          durTxt = `${prefix} ${Number(res.start_s || 0).toFixed(1)}s–${Number(res.end_s || res.duration_s).toFixed(1)}s / 全片 ${res.full_duration_s.toFixed(1)}s`;
+        }
         [
           `${res.sample_rate / 1000} kHz 立体声`,
           durTxt,

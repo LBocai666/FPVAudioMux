@@ -189,8 +189,8 @@ TUNING_META: List[Dict] = [
     {
         "key": "pitch_scale",
         "label": "音高 / 转速倍率",
-        "min": 0.65,
-        "max": 1.45,
+        "min": 0.66,
+        "max": 1.46,
         "step": 0.02,
         "unit": "x",
         "what": "整体拉高或压低四只电机与螺旋桨的基准音调。",
