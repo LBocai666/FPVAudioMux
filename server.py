@@ -25,11 +25,14 @@ from align_and_mux import (
     probe_video_info,
 )
 from audio_synth import (
+    find_active_flight_start,
     get_audio_presets_schema,
+    parse_flylog_ext,
     synthesize_from_bbl,
     synthesize_from_flylog,
 )
 from bbl_parser import parse_bbl
+import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -508,7 +511,20 @@ def _generate_preview_audio(body: Dict) -> Dict:
     style = (body.get("style") or "cinematic").strip().lower()
     tuning = body.get("tuning") if isinstance(body.get("tuning"), dict) else None
     full_render = bool(body.get("full", False))
-    max_dur = None if full_render else float(body.get("max_duration_s", 40.0) or 40.0)
+
+    raw_clip = body.get("clip_duration_s", body.get("max_duration_s", 20.0))
+    try:
+        clip_dur = max(4.0, min(120.0, float(raw_clip if raw_clip is not None else 20.0)))
+    except (TypeError, ValueError):
+        clip_dur = 20.0
+
+    raw_start = body.get("start_s", None)
+    req_start: Optional[float] = None
+    if raw_start is not None and str(raw_start).strip() != "":
+        try:
+            req_start = max(0.0, float(raw_start))
+        except (TypeError, ValueError):
+            req_start = None
 
     bbl_path = (body.get("bbl_path") or "").strip()
     log_path = (body.get("log_path") or "").strip()
@@ -526,12 +542,23 @@ def _generate_preview_audio(body: Dict) -> Dict:
 
     token = uuid.uuid4().hex[:14]
     out_wav = os.path.join(PREVIEW_DIR, f"preview_{token}.wav")
+    auto_start = False
 
     if use_kind == "bbl":
         if not bbl_path or not os.path.isfile(bbl_path):
             raise RuntimeError("请先选择有效的 .bbl 黑匣子文件")
         bbl_data = parse_bbl(bbl_path)
         full_dur = float(bbl_data.duration_s)
+        if full_render:
+            eff_start = 0.0
+            eff_clip = None
+        else:
+            if req_start is None:
+                eff_start = find_active_flight_start(bbl_data.t_s, np.mean(bbl_data.motor_norm, axis=1), clip_dur)
+                auto_start = True
+            else:
+                eff_start = min(req_start, max(0.0, full_dur - 1.0))
+            eff_clip = clip_dur
         res = synthesize_from_bbl(
             bbl_path,
             out_wav,
@@ -539,13 +566,26 @@ def _generate_preview_audio(body: Dict) -> Dict:
             style=style,
             tuning=tuning,
             bbl_data=bbl_data,
-            max_duration_s=max_dur,
+            start_s=eff_start,
+            clip_duration_s=eff_clip,
         )
     elif use_kind == "log":
         if not log_path or not os.path.isfile(log_path):
             raise RuntimeError("请先选择有效的遥控器 .log 日志文件")
-        t_log, _ = parse_flylog(log_path)
+        parsed_log = parse_flylog_ext(log_path)
+        t_log = parsed_log["t_s"]
         full_dur = float(t_log[-1])
+        if full_render:
+            eff_start = 0.0
+            eff_clip = None
+        else:
+            if req_start is None:
+                thr_01 = np.clip((parsed_log["sticks"][:, 0] + 1024.0) / 2048.0, 0.0, 1.0)
+                eff_start = find_active_flight_start(t_log, thr_01, clip_dur)
+                auto_start = True
+            else:
+                eff_start = min(req_start, max(0.0, full_dur - 1.0))
+            eff_clip = clip_dur
 
         # Try O4 2000Hz gyro fusion automatically when a valid DJI O4 MP4 is also selected
         o4_fusion = None
@@ -562,7 +602,6 @@ def _generate_preview_audio(body: Dict) -> Dict:
                 t_o4, w_o4 = al.pop("_o4_omega")
                 o4_fusion = {"t_o4": t_o4, "w_o4": w_o4, "offset_s": al["offset_s"]}
             except Exception:
-                # Fall back cleanly to pure .log preview if video isn't matched yet
                 o4_fusion = None
 
         res = synthesize_from_flylog(
@@ -572,19 +611,26 @@ def _generate_preview_audio(body: Dict) -> Dict:
             style=style,
             tuning=tuning,
             o4_fusion=o4_fusion,
-            max_duration_s=max_dur,
+            start_s=eff_start,
+            clip_duration_s=eff_clip,
+            parsed_log=parsed_log,
         )
     else:
         raise RuntimeError(f"不支持的试听路线: {mode}")
 
     _prune_old_previews()
+    actual_start = round(float(eff_start), 2)
+    actual_end = round(min(full_dur, actual_start + float(res["duration_s"])), 2)
     return {
         "token": token,
         "audio_url": f"/api/preview-audio?token={token}",
         "source_kind": use_kind,
+        "start_s": actual_start,
+        "end_s": actual_end,
+        "auto_start": auto_start,
         "duration_s": res["duration_s"],
         "full_duration_s": round(full_dur, 2),
-        "is_partial": bool(max_dur is not None and full_dur > res["duration_s"] + 0.25),
+        "is_partial": bool((not full_render) and (full_dur > res["duration_s"] + 0.25)),
         "render_ms": res["render_ms"],
         "sample_rate": res["sample_rate"],
         "channels": res["channels"],
