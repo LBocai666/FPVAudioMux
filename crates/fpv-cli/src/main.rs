@@ -19,11 +19,17 @@ enum Commands {
         #[arg(long)]
         dump_motor_f64: Option<PathBuf>,
     },
+    /// Probe an MP4/MOV container natively without ffprobe
+    ProbeMp4 { path: PathBuf },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::ProbeMp4 { path } => {
+            let info = fpv_core::mp4_probe::probe_video_info(&path)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
         Commands::ParseBbl {
             path,
             dump_gyro_f64,
