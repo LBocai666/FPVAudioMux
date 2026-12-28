@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -929,7 +930,9 @@ fn merge_trak_boxes(
 
 fn canonical_norm(p: &Path) -> String {
     let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    abs.to_string_lossy().to_ascii_lowercase()
+    abs.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase()
 }
 
 pub fn assert_not_overwriting_sources(src_paths: &[PathBuf], out_path: &Path) -> Result<()> {
@@ -1012,10 +1015,9 @@ pub fn publish_temp_mp4(
     if !keep_versions {
         assert_not_overwriting_sources(src_paths, desired_out)?;
         let existed = desired_out.exists();
-        if existed {
-            // Atomic replacement on Windows: remove destination or replace
-            let _ = fs::remove_file(desired_out);
-        }
+        // Rust's `fs::rename` uses atomic `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on Windows
+        // and `rename(2)` on Unix — NEVER pre-delete `desired_out`, so a failed rename cannot lose
+        // the previously published file.
         fs::rename(tmp_out, desired_out)?;
         return Ok((desired_out.to_path_buf(), existed));
     }
@@ -1029,23 +1031,38 @@ pub fn publish_temp_mp4(
             ver += 1;
             continue;
         }
-        match fs::rename(tmp_out, &cand) {
-            Ok(()) => return Ok((cand, false)),
+        // Prefer atomic non-overwriting hard-link + unlink on NTFS/ext4 so concurrent writers
+        // can never clobber an existing version; fall back to rename on FAT32/exFAT.
+        match fs::hard_link(tmp_out, &cand) {
+            Ok(()) => {
+                let _ = fs::remove_file(tmp_out);
+                return Ok((cand, false));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 cand = next_versioned_mp4_path(desired_out, ver)?;
                 ver += 1;
+                continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(_) => {
+                if cand.exists() {
+                    cand = next_versioned_mp4_path(desired_out, ver)?;
+                    ver += 1;
+                    continue;
+                }
+                fs::rename(tmp_out, &cand)?;
+                return Ok((cand, false));
+            }
         }
     }
 }
 
-/// Bit-exact single-segment ALAC injector into an original DJI O3/O4 MP4.
-pub fn inject_alac_into_dji_mp4(
+/// Bit-exact single-segment ALAC injector into an original DJI O3/O4 MP4 (with optional cancel flag).
+pub fn inject_alac_into_dji_mp4_cancellable(
     orig_mp4_path: &Path,
     alac: &EncodedAlac,
     out_mp4_path: &Path,
     keep_versions: bool,
+    cancel: Option<&AtomicBool>,
     mut progress_cb: impl FnMut(f64),
 ) -> Result<MuxResult> {
     let srcs = vec![orig_mp4_path.to_path_buf()];
@@ -1137,6 +1154,9 @@ pub fn inject_alac_into_dji_mp4(
         let mut copied = 0u64;
         let mut buf = vec![0u8; 8 * 1024 * 1024];
         while rem > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+            }
             let want = (rem as usize).min(buf.len());
             let n = fin.read(&mut buf[..want])?;
             if n == 0 {
@@ -1150,6 +1170,9 @@ pub fn inject_alac_into_dji_mp4(
             if moov_box.pos > 0 {
                 progress_cb((copied as f64 / moov_box.pos as f64).min(0.95));
             }
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
         }
         fout.write_all(&audio_mdat_box)?;
         fout.write_all(&new_moov)?;
@@ -1184,12 +1207,31 @@ pub fn inject_alac_into_dji_mp4(
     })
 }
 
+/// Bit-exact single-segment ALAC injector into an original DJI O3/O4 MP4.
+pub fn inject_alac_into_dji_mp4(
+    orig_mp4_path: &Path,
+    alac: &EncodedAlac,
+    out_mp4_path: &Path,
+    keep_versions: bool,
+    progress_cb: impl FnMut(f64),
+) -> Result<MuxResult> {
+    inject_alac_into_dji_mp4_cancellable(
+        orig_mp4_path,
+        alac,
+        out_mp4_path,
+        keep_versions,
+        None,
+        progress_cb,
+    )
+}
+
 /// Single-pass bit-exact MP4 box-level merger + lossless ALAC injector for 1 or more DJI split MP4s (>4GB co64).
-pub fn merge_and_inject_alac_into_dji_mp4(
+pub fn merge_and_inject_alac_into_dji_mp4_cancellable(
     orig_mp4_paths: &[PathBuf],
     alac: Option<&EncodedAlac>,
     out_mp4_path: &Path,
     keep_versions: bool,
+    cancel: Option<&AtomicBool>,
     mut progress_cb: impl FnMut(f64),
 ) -> Result<MuxResult> {
     if orig_mp4_paths.is_empty() {
@@ -1200,11 +1242,12 @@ pub fn merge_and_inject_alac_into_dji_mp4(
     if orig_mp4_paths.len() == 1
         && let Some(a) = alac
     {
-        return inject_alac_into_dji_mp4(
+        return inject_alac_into_dji_mp4_cancellable(
             &orig_mp4_paths[0],
             a,
             out_mp4_path,
             keep_versions,
+            cancel,
             progress_cb,
         );
     }
@@ -1392,6 +1435,9 @@ pub fn merge_and_inject_alac_into_dji_mp4(
             fin.seek(SeekFrom::Start(*src_start))?;
             let mut rem = *copy_len;
             while rem > 0 {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+                }
                 let want = (rem as usize).min(buf.len());
                 let n = fin.read(&mut buf[..want])?;
                 if n == 0 {
@@ -1410,6 +1456,9 @@ pub fn merge_and_inject_alac_into_dji_mp4(
                     progress_cb((copied as f64 / total_copy_bytes as f64).min(0.95));
                 }
             }
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
         }
         if !audio_mdat_box.is_empty() {
             fout.write_all(&audio_mdat_box)?;
@@ -1446,10 +1495,28 @@ pub fn merge_and_inject_alac_into_dji_mp4(
     })
 }
 
+/// Single-pass bit-exact MP4 box-level merger + lossless ALAC injector for 1 or more DJI split MP4s (>4GB co64).
+pub fn merge_and_inject_alac_into_dji_mp4(
+    orig_mp4_paths: &[PathBuf],
+    alac: Option<&EncodedAlac>,
+    out_mp4_path: &Path,
+    keep_versions: bool,
+    progress_cb: impl FnMut(f64),
+) -> Result<MuxResult> {
+    merge_and_inject_alac_into_dji_mp4_cancellable(
+        orig_mp4_paths,
+        alac,
+        out_mp4_path,
+        keep_versions,
+        None,
+        progress_cb,
+    )
+}
+
 /// High-level helper: slice stereo PCM16 at `offset_s`, encode lossless ALAC in pure Rust,
-/// and box-merge/inject into 1 or more original DJI MP4s.
+/// and box-merge/inject into 1 or more original DJI MP4s (with optional mid-copy cancellation).
 #[allow(clippy::too_many_arguments)]
-pub fn mux_pcm16_into_dji_mp4(
+pub fn mux_pcm16_into_dji_mp4_cancellable(
     mp4_paths: &[PathBuf],
     pcm_stereo: &[[i16; 2]],
     sample_rate: u32,
@@ -1458,9 +1525,13 @@ pub fn mux_pcm16_into_dji_mp4(
     min_coverage_ratio: f64,
     keep_versions: bool,
     gap_intervals: &[(f64, f64)],
+    cancel: Option<&AtomicBool>,
     mut emit: impl FnMut(&str),
     progress_cb: impl FnMut(f64),
 ) -> Result<MuxResult> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+    }
     let mut target_dur = 0.0;
     for p in mp4_paths {
         target_dur += read_video_track_exact_duration_s(p)?;
@@ -1480,6 +1551,9 @@ pub fn mux_pcm16_into_dji_mp4(
         min_coverage_ratio,
         gap_intervals,
     )?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+    }
     let alac = encode_pcm16_stereo_to_alac(&aligned_pcm, sample_rate)?;
 
     if mp4_paths.len() > 1 {
@@ -1491,11 +1565,12 @@ pub fn mux_pcm16_into_dji_mp4(
         emit("正在执行 MP4 盒级无损注音（原视频与大疆陀螺仪逐字节零损保留）...");
     }
 
-    let res = merge_and_inject_alac_into_dji_mp4(
+    let res = merge_and_inject_alac_into_dji_mp4_cancellable(
         mp4_paths,
         Some(&alac),
         out_mp4_path,
         keep_versions,
+        cancel,
         progress_cb,
     )?;
     let actual_name = Path::new(&res.output_path)
@@ -1512,6 +1587,36 @@ pub fn mux_pcm16_into_dji_mp4(
         res.output_size as f64 / 1_048_576.0
     ));
     Ok(res)
+}
+
+/// High-level helper: slice stereo PCM16 at `offset_s`, encode lossless ALAC in pure Rust,
+/// and box-merge/inject into 1 or more original DJI MP4s.
+#[allow(clippy::too_many_arguments)]
+pub fn mux_pcm16_into_dji_mp4(
+    mp4_paths: &[PathBuf],
+    pcm_stereo: &[[i16; 2]],
+    sample_rate: u32,
+    out_mp4_path: &Path,
+    offset_s: f64,
+    min_coverage_ratio: f64,
+    keep_versions: bool,
+    gap_intervals: &[(f64, f64)],
+    emit: impl FnMut(&str),
+    progress_cb: impl FnMut(f64),
+) -> Result<MuxResult> {
+    mux_pcm16_into_dji_mp4_cancellable(
+        mp4_paths,
+        pcm_stereo,
+        sample_rate,
+        out_mp4_path,
+        offset_s,
+        min_coverage_ratio,
+        keep_versions,
+        gap_intervals,
+        None,
+        emit,
+        progress_cb,
+    )
 }
 
 #[cfg(test)]

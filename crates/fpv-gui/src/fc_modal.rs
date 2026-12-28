@@ -156,7 +156,10 @@ impl FcModalState {
                 FcBgResult::EnterMsc(res) => {
                     self.action_in_flight = false;
                     match res {
-                        Ok(msg) => self.notice = Some((ACCENT_SKY, msg)),
+                        Ok(msg) => {
+                            self.notice = Some((ACCENT_SKY, msg));
+                            self.last_poll_done = None;
+                        }
                         Err(e) => self.notice = Some((ACCENT_RED, e)),
                     }
                 }
@@ -171,6 +174,7 @@ impl FcModalState {
                             exported_dir = Some(PathBuf::from(&exp.dest_dir));
                             self.notice = Some((ACCENT_GREEN, msg));
                             self.last_export_detail = Some(exp);
+                            self.last_poll_done = None;
                         }
                         Err(e) => self.notice = Some((ACCENT_RED, e)),
                     }
@@ -178,7 +182,10 @@ impl FcModalState {
                 FcBgResult::Eject(res) => {
                     self.action_in_flight = false;
                     match res {
-                        Ok(msg) => self.notice = Some((ACCENT_GREEN, msg)),
+                        Ok(msg) => {
+                            self.notice = Some((ACCENT_GREEN, msg));
+                            self.last_poll_done = None;
+                        }
                         Err(e) => self.notice = Some((ACCENT_RED, e)),
                     }
                 }
@@ -186,7 +193,10 @@ impl FcModalState {
                     self.action_in_flight = false;
                     self.erase_confirm_checked = false;
                     match res {
-                        Ok(msg) => self.notice = Some((ACCENT_AMBER, msg)),
+                        Ok(msg) => {
+                            self.notice = Some((ACCENT_AMBER, msg));
+                            self.last_poll_done = None;
+                        }
                         Err(e) => self.notice = Some((ACCENT_RED, e)),
                     }
                 }
@@ -204,7 +214,8 @@ impl FcModalState {
         }
         action.exported_dest_dir = self.drain_messages();
 
-        // Serialized gentle polling while modal is open
+        // Serialized gentle polling while modal is open (NEVER poll while an active COM/MSC
+        // operation is in flight, avoiding Win32 port-busy / volume-lock collisions).
         let poll_interval = match self.status {
             FcStatus::Erasing { .. } => Duration::from_millis(600),
             _ => Duration::from_millis(1600),
@@ -213,11 +224,12 @@ impl FcModalState {
             .last_poll_done
             .map(|t| t.elapsed() >= poll_interval)
             .unwrap_or(true);
-        if due && !self.poll_in_flight {
+        if due && !self.poll_in_flight && !self.action_in_flight {
             self.trigger_poll(false, ctx);
         }
         ctx.request_repaint_after(Duration::from_millis(400));
 
+        let max_modal_h = (ctx.content_rect().height() - 120.0).max(260.0);
         let mut is_open = self.open;
         egui::Window::new("飞控黑匣子导出与闪存工具")
             .open(&mut is_open)
@@ -234,70 +246,75 @@ impl FcModalState {
                     .inner_margin(Margin::same(18)),
             )
             .show(ctx, |ui| {
-                // Safety statement banner
-                subcard_frame().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        badge(ui, "安全白名单保护", ACCENT_GREEN, ACCENT_GREEN_BG);
-                        ui.label(
-                            RichText::new(
-                                "仅支持只读查询、切换 U 盘模式与清空黑匣子闪存，绝不修改任何 PID/端口/模式配置。",
-                            )
-                            .color(TEXT_SECONDARY)
-                            .size(12.0),
-                        );
-                    });
-                });
-                ui.add_space(10.0);
-
-                if let Some((col, ref msg)) = self.notice {
-                    let bg = if col == ACCENT_RED {
-                        ACCENT_RED_BG
-                    } else if col == ACCENT_GREEN {
-                        ACCENT_GREEN_BG
-                    } else if col == ACCENT_AMBER {
-                        ACCENT_AMBER_BG
-                    } else {
-                        ACCENT_SKY_DIM
-                    };
-                    Frame::new()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0, col.linear_multiply(0.6)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(col).size(12.5));
+                egui::ScrollArea::vertical()
+                    .max_height(max_modal_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // Safety statement banner
+                        subcard_frame().show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                badge(ui, "安全白名单保护", ACCENT_GREEN, ACCENT_GREEN_BG);
+                                ui.label(
+                                    RichText::new(
+                                        "仅支持只读查询、切换 U 盘模式与清空黑匣子闪存，绝不修改任何 PID/端口/模式配置。",
+                                    )
+                                    .color(TEXT_SECONDARY)
+                                    .size(12.0),
+                                );
+                            });
                         });
-                    ui.add_space(10.0);
-                }
+                        ui.add_space(10.0);
 
-                let status_snapshot = self.status.clone();
-                match status_snapshot {
-                    FcStatus::Idle { last_export } => {
-                        self.render_idle(ui, ctx, last_export.as_ref());
-                    }
-                    FcStatus::Busy {
-                        message,
-                        last_export,
-                        ..
-                    } => {
-                        self.render_busy(ui, ctx, &message, last_export.as_ref());
-                    }
-                    FcStatus::FcConnected { fc, last_export } => {
-                        self.render_fc_connected(ui, ctx, &fc, last_export.as_ref());
-                    }
-                    FcStatus::MscMounted { msc, .. } => {
-                        self.render_msc_mounted(ui, ctx, &msc, default_dir);
-                    }
-                    FcStatus::Erasing { erase, .. } => {
-                        self.render_erasing(ui, &erase);
-                    }
-                    FcStatus::EraseDone { erase, .. } => {
-                        self.render_erase_terminal(ui, ctx, &erase, true);
-                    }
-                    FcStatus::EraseError { erase, .. } => {
-                        self.render_erase_terminal(ui, ctx, &erase, false);
-                    }
-                }
+                        if let Some((col, ref msg)) = self.notice {
+                            let bg = if col == ACCENT_RED {
+                                ACCENT_RED_BG
+                            } else if col == ACCENT_GREEN {
+                                ACCENT_GREEN_BG
+                            } else if col == ACCENT_AMBER {
+                                ACCENT_AMBER_BG
+                            } else {
+                                ACCENT_SKY_DIM
+                            };
+                            Frame::new()
+                                .fill(bg)
+                                .stroke(Stroke::new(1.0, col.linear_multiply(0.6)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(msg).color(col).size(12.5));
+                                });
+                            ui.add_space(10.0);
+                        }
+
+                        let status_snapshot = self.status.clone();
+                        match status_snapshot {
+                            FcStatus::Idle { last_export } => {
+                                self.render_idle(ui, ctx, last_export.as_ref());
+                            }
+                            FcStatus::Busy {
+                                message,
+                                last_export,
+                                ..
+                            } => {
+                                self.render_busy(ui, ctx, &message, last_export.as_ref());
+                            }
+                            FcStatus::FcConnected { fc, last_export } => {
+                                self.render_fc_connected(ui, ctx, &fc, last_export.as_ref());
+                            }
+                            FcStatus::MscMounted { msc, .. } => {
+                                self.render_msc_mounted(ui, ctx, &msc, default_dir);
+                            }
+                            FcStatus::Erasing { erase, .. } => {
+                                self.render_erasing(ui, &erase);
+                            }
+                            FcStatus::EraseDone { erase, .. } => {
+                                self.render_erase_terminal(ui, ctx, &erase, true);
+                            }
+                            FcStatus::EraseError { erase, .. } => {
+                                self.render_erase_terminal(ui, ctx, &erase, false);
+                            }
+                        }
+                    });
             });
 
         if !is_open {

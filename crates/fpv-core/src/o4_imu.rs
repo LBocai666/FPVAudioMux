@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use telemetry_parser::Input;
 use telemetry_parser::tags_impl::{GroupId, TagId, TagValue};
@@ -80,9 +80,26 @@ fn quaternions_to_omega(mut quats: Vec<(f64, [f64; 4])>) -> Result<(Vec<f64>, Ve
     Ok((t_o4, w_o4))
 }
 
-/// Extract angular velocity directly from a single DJI O3/O4 MP4 file's embedded `djmd` track.
-pub fn extract_o4_omega_single<P: AsRef<Path>>(mp4_path: P) -> Result<O4OmegaData> {
-    let path = mp4_path.as_ref();
+/// Extract angular velocity directly from a single DJI O3/O4 MP4 file's embedded `djmd` track,
+/// forwarding live progress `[0.0, 1.0]` and optional cancellation into `telemetry-parser`.
+pub fn extract_o4_omega_single_with_progress<P: AsRef<Path>>(
+    mp4_path: P,
+    cancel: Option<&AtomicBool>,
+    mut progress_cb: impl FnMut(f64),
+) -> Result<O4OmegaData> {
+    extract_o4_omega_single_impl(mp4_path.as_ref(), cancel, &mut progress_cb)
+}
+
+/// Non-generic core implementation so `telemetry_parser::Input::from_stream` is monomorphized
+/// exactly once across the entire binary (avoiding multi-MB code bloat from closure generics).
+fn extract_o4_omega_single_impl(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    progress_cb: &mut dyn FnMut(f64),
+) -> Result<O4OmegaData> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+    }
     let display = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -90,9 +107,34 @@ pub fn extract_o4_omega_single<P: AsRef<Path>>(mp4_path: P) -> Result<O4OmegaDat
     let file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let input = Input::from_stream(&mut reader, size, path, |_| {}, cancel)
-        .map_err(|e| FpvError::O4Imu(format!("无法从 {display} 解析 DJI 机载陀螺仪数据: {e}")))?;
+    let inner_cancel = Arc::new(AtomicBool::new(false));
+    let inner_cancel_cb = Arc::clone(&inner_cancel);
+    let cb_cell = std::cell::RefCell::new(progress_cb);
+    let input = Input::from_stream(
+        &mut reader,
+        size,
+        path,
+        |p| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                inner_cancel_cb.store(true, Ordering::Relaxed);
+            }
+            if p.is_finite() {
+                (cb_cell.borrow_mut())(p.clamp(0.0, 1.0));
+            }
+        },
+        Arc::clone(&inner_cancel),
+    )
+    .map_err(|e| {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || inner_cancel.load(Ordering::Relaxed)
+        {
+            FpvError::InvalidArgument("任务已被用户取消".into())
+        } else {
+            FpvError::O4Imu(format!("无法从 {display} 解析 DJI 机载陀螺仪数据: {e}"))
+        }
+    })?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+    }
 
     let camera_model = input
         .camera_model()
@@ -177,13 +219,24 @@ pub fn extract_o4_omega_single<P: AsRef<Path>>(mp4_path: P) -> Result<O4OmegaDat
     })
 }
 
-/// Load and seamlessly stitch O4 IMU angular velocities across 1 or more sequential DJI split MP4 files.
-pub fn load_o4_omega_sequence(
+/// Extract angular velocity directly from a single DJI O3/O4 MP4 file's embedded `djmd` track.
+pub fn extract_o4_omega_single<P: AsRef<Path>>(mp4_path: P) -> Result<O4OmegaData> {
+    extract_o4_omega_single_with_progress(mp4_path, None, |_| {})
+}
+
+/// Load and seamlessly stitch O4 IMU angular velocities across 1 or more sequential DJI split MP4 files,
+/// streaming per-segment progress `[0.0, 1.0]` and honoring cancellation.
+pub fn load_o4_omega_sequence_with_progress(
     mp4_paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
     mut emit: impl FnMut(&str),
+    mut progress_cb: impl FnMut(f64),
 ) -> Result<O4OmegaData> {
     if mp4_paths.is_empty() {
         return Err(FpvError::O4Imu("未提供有效的 MP4 视频路径".into()));
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
     }
     if mp4_paths.len() == 1 {
         let name = mp4_paths[0]
@@ -193,7 +246,7 @@ pub fn load_o4_omega_sequence(
         emit(&format!(
             "正在原生直读 O4 原片 2000Hz 机载陀螺仪 ({name})..."
         ));
-        return extract_o4_omega_single(&mp4_paths[0]);
+        return extract_o4_omega_single_with_progress(&mp4_paths[0], cancel, progress_cb);
     }
 
     let mut t_all = Vec::new();
@@ -204,6 +257,9 @@ pub fn load_o4_omega_sequence(
     let total_n = mp4_paths.len();
 
     for (idx, p) in mp4_paths.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+        }
         let name = p
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -212,7 +268,11 @@ pub fn load_o4_omega_sequence(
             "正在原生直读 O4 机载陀螺仪（分段 {}/{total_n}: {name}）...",
             idx + 1
         ));
-        let seg = extract_o4_omega_single(p)?;
+        let seg_base = idx as f64 / total_n as f64;
+        let seg_span = 1.0 / total_n as f64;
+        let seg = extract_o4_omega_single_with_progress(p, cancel, |p_seg| {
+            progress_cb((seg_base + seg_span * p_seg).clamp(0.0, 1.0));
+        })?;
         if model.is_empty() {
             model = seg.camera_model;
         }
@@ -235,6 +295,7 @@ pub fn load_o4_omega_sequence(
             last_t = t;
         }
     }
+    progress_cb(1.0);
 
     Ok(O4OmegaData {
         t_s: t_clean,
@@ -243,6 +304,14 @@ pub fn load_o4_omega_sequence(
         quaternion_count: total_q,
         camera_model: model,
     })
+}
+
+/// Load and seamlessly stitch O4 IMU angular velocities across 1 or more sequential DJI split MP4 files.
+pub fn load_o4_omega_sequence(
+    mp4_paths: &[PathBuf],
+    emit: impl FnMut(&str),
+) -> Result<O4OmegaData> {
+    load_o4_omega_sequence_with_progress(mp4_paths, None, emit, |_| {})
 }
 
 #[cfg(test)]

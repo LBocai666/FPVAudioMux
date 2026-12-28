@@ -4,16 +4,20 @@
 //! missing-motor rejection, lock non-leakage on bad requests, DJI split grouping, and EdgeTX naming).
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Barrier};
 
 use fpv_core::alac::{encode_pcm16_stereo_to_alac, slice_pcm16_stereo};
-use fpv_core::align::{DEFAULT_RESPONSE_COMP_MS, align_bbl_to_o4_data};
+use fpv_core::align::{DEFAULT_RESPONSE_COMP_MS, align_bbl_to_o4_data, align_flylog_to_o4_data};
 use fpv_core::audio_synth::{
-    DronePresetId, SAMPLE_RATE, SoundStyleId, TuningParams, synthesize_telemetry,
-    telemetry_from_bbl,
+    DronePresetId, SAMPLE_RATE, SoundStyleId, TuningParams, extract_acoustic_fingerprint,
+    synthesize_telemetry, synthesize_to_wav_file, telemetry_from_bbl,
 };
 use fpv_core::bbl_parser::BblData;
+use fpv_core::flylog::parse_flylog_str;
+use fpv_core::mp4_mux::{assert_not_overwriting_sources, mux_pcm16_into_dji_mp4_cancellable};
 use fpv_core::mp4_probe::VideoInfo;
 use fpv_core::o4_imu::O4OmegaData;
 use fpv_core::pairing::{build_video_group, is_dji_split_continuation};
@@ -429,4 +433,249 @@ fn edgetx_script_filename_complies_with_6_char_limit() {
         stem.len() <= 6,
         "EdgeTX Function script stem must be <= 6 chars, got '{stem}'"
     );
+}
+
+#[test]
+fn loudness_linearity_determinism_self_fingerprint_and_bbl_gap_silence() {
+    let bbl = make_synthetic_bbl(16.0, false, Some((5.0, 11.0)));
+    let tele = telemetry_from_bbl(&bbl, DronePresetId::Cinewhoop, None, None).unwrap();
+
+    // 1) valid_mask is strictly 0.0 inside BBL pause gap
+    let vm = tele.valid_mask.as_ref().expect("valid_mask present");
+    let mut mid_checked = 0usize;
+    for (i, &t) in tele.t_s.iter().enumerate() {
+        if t > 5.5 && t < 10.5 {
+            assert_eq!(vm[i], 0.0, "expected valid_mask=0 inside gap at t={t:.2}s");
+            mid_checked += 1;
+        }
+    }
+    assert!(mid_checked > 100);
+
+    // 2) Bit-exact determinism across two runs + silence inside gap
+    let out1 = synthesize_telemetry(
+        &tele,
+        DronePresetId::Cinewhoop,
+        SoundStyleId::Cinematic,
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let out2 = synthesize_telemetry(
+        &tele,
+        DronePresetId::Cinewhoop,
+        SoundStyleId::Cinematic,
+        None,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        out1.pcm16, out2.pcm16,
+        "synthesis must be bit-exact deterministic"
+    );
+
+    let sr = SAMPLE_RATE as usize;
+    let gap_rms = rms_dbfs(&out1.pcm16[6 * sr..10 * sr]);
+    let act_rms = rms_dbfs(&out1.pcm16[sr..4 * sr]);
+    assert!(
+        gap_rms < -70.0,
+        "expected silence inside BBL gap, got {gap_rms:.2} dBFS"
+    );
+    assert!(
+        act_rms > -25.0,
+        "active flight segment too quiet: {act_rms:.2} dBFS"
+    );
+
+    // 3) -6.0 dB loudness linearity
+    let mut tun_m6 = SoundStyleId::Cinematic.profile().defaults;
+    tun_m6.loudness_db = -6.0;
+    let out_m6 = synthesize_telemetry(
+        &tele,
+        DronePresetId::Cinewhoop,
+        SoundStyleId::Cinematic,
+        Some(tun_m6),
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let delta_db = rms_dbfs(&out_m6.pcm16[sr..4 * sr]) - act_rms;
+    assert!(
+        (delta_db - (-6.0)).abs() <= 0.15,
+        "-6 dB linearity violated: delta={delta_db:+.3} dB"
+    );
+
+    // 4) Differential self-fingerprint == 0 dB
+    let tmp = std::env::temp_dir().join(format!("fpv_reg_fp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let wav_p = tmp.join("ref.wav");
+    synthesize_to_wav_file(&out1, &wav_p).unwrap();
+    let fp = extract_acoustic_fingerprint(&wav_p, Some(&wav_p), 24).unwrap();
+    assert!(fp.differential);
+    let max_dev = fp.gain_db.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    assert!(max_dev < 1e-6, "self-fingerprint max_dev={max_dev}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn flylog_pause_gap_3d_alignment_accuracy_and_coverage_gate() {
+    let true_raw_offset_s = 0.680;
+    let o4_fs = 1000.0;
+    let o4_dur = 40.0;
+    let n_o4 = (o4_dur * o4_fs) as usize;
+
+    // Arbitrary orthogonal 3D mount rotation
+    let rot = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut t_o4 = Vec::with_capacity(n_o4);
+    let mut w_o4 = Vec::with_capacity(n_o4);
+    for i in 0..n_o4 {
+        let t = i as f64 / o4_fs;
+        let tl = t + true_raw_offset_s;
+        let roll = 180.0 * (1.7 * tl).sin() + 90.0 * (4.3 * tl).cos();
+        let pitch = 140.0 * (1.3 * tl).cos() - 60.0 * (3.1 * tl).sin();
+        let yaw_body = 110.0 * (0.9 * tl).sin() + 45.0 * (2.6 * tl).cos();
+        t_o4.push(t);
+        w_o4.push([
+            rot[0][0] * roll + rot[0][1] * pitch + rot[0][2] * yaw_body,
+            rot[1][0] * roll + rot[1][1] * pitch + rot[1][2] * yaw_body,
+            rot[2][0] * roll + rot[2][1] * pitch + rot[2][2] * yaw_body,
+        ]);
+    }
+    let o4 = O4OmegaData {
+        t_s: t_o4,
+        w_dps: w_o4,
+        camera_model: "DJI O4P".into(),
+        quaternion_count: n_o4 + 1,
+        total_video_duration_s: o4_dur,
+    };
+
+    let build_log = |gap: Option<(f64, f64)>| -> String {
+        let mut lines = Vec::new();
+        for k in 0..=880 {
+            let t = k as f64 * 0.05;
+            if let Some((gs, ge)) = gap
+                && t > gs
+                && t < ge
+            {
+                continue;
+            }
+            let roll = 180.0 * (1.7 * t).sin() + 90.0 * (4.3 * t).cos();
+            let pitch = 140.0 * (1.3 * t).cos() - 60.0 * (3.1 * t).sin();
+            let yaw_body = 110.0 * (0.9 * t).sin() + 45.0 * (2.6 * t).cos();
+            // EdgeTX stick sign: yaw = -yaw_body
+            lines.push(format!(
+                "{t:.3},100,{:.2},{:.2},{:.2}",
+                -yaw_body * 3.0,
+                pitch * 3.0,
+                roll * 3.0
+            ));
+        }
+        lines.join("\n")
+    };
+
+    // 1) Moderate 10s pause gap (75% coverage >= 50%) aligns accurately
+    let log_ok = parse_flylog_str(&build_log(Some((12.0, 22.0)))).unwrap();
+    let res =
+        align_flylog_to_o4_data(o4.clone(), &log_ok, DEFAULT_RESPONSE_COMP_MS, |_| {}).unwrap();
+    let expected_final = true_raw_offset_s + DEFAULT_RESPONSE_COMP_MS / 1000.0;
+    assert!(
+        (res.align.offset_s - expected_final).abs() < 0.015,
+        "flylog offset mismatch: got {:.4}s vs {:.4}s",
+        res.align.offset_s,
+        expected_final
+    );
+    assert!(res.align.correlation > 0.90, "r={}", res.align.correlation);
+    assert!(res.rot_confidence > 0.90, "rot_conf={}", res.rot_confidence);
+
+    // 2) Excessive 26s pause gap (35% coverage < 50%) MUST be rejected
+    let log_bad = parse_flylog_str(&build_log(Some((10.0, 36.0)))).unwrap();
+    let err = align_flylog_to_o4_data(o4, &log_bad, DEFAULT_RESPONSE_COMP_MS, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("覆盖不足"));
+}
+
+#[test]
+fn concurrent_render_lock_barrier_race_and_source_protection_and_cancel() {
+    // 1) Atomic render lock race behind Barrier(2)
+    let engine = Arc::new(PipelineEngine::new());
+    let barrier = Arc::new(Barrier::new(2));
+    let hold_start = Arc::new(Barrier::new(2));
+
+    let e1 = Arc::clone(&engine);
+    let b1 = Arc::clone(&barrier);
+    let h1 = Arc::clone(&hold_start);
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        match e1.try_acquire_render("任务A") {
+            Ok(_g) => {
+                h1.wait();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                true
+            }
+            Err(_) => {
+                h1.wait();
+                false
+            }
+        }
+    });
+
+    let e2 = Arc::clone(&engine);
+    let b2 = Arc::clone(&barrier);
+    let h2 = Arc::clone(&hold_start);
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        match e2.try_acquire_render("任务B") {
+            Ok(_g) => {
+                h2.wait();
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                true
+            }
+            Err(_) => {
+                h2.wait();
+                false
+            }
+        }
+    });
+
+    let w1 = t1.join().unwrap();
+    let w2 = t2.join().unwrap();
+    assert_ne!(w1, w2, "exactly one thread must win atomic render_lock");
+    assert!(engine.active_render_owner().is_empty());
+
+    // 2) Original source overwrite protection + cancelled mux leaves zero temp files
+    let tmp = std::env::temp_dir().join(format!("fpv_reg_prot_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let src = tmp.join("DJI_0001.MP4");
+    fs::write(&src, b"dummy").unwrap();
+    assert!(assert_not_overwriting_sources(std::slice::from_ref(&src), &src).is_err());
+
+    let cancel = AtomicBool::new(true);
+    let pcm = vec![[0i16; 2]; 48_000];
+    let out = tmp.join("out.mp4");
+    let err = mux_pcm16_into_dji_mp4_cancellable(
+        std::slice::from_ref(&src),
+        &pcm,
+        48_000,
+        &out,
+        0.0,
+        0.5,
+        false,
+        &[],
+        Some(&cancel),
+        |_| {},
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("取消"));
+    let leftovers: Vec<_> = fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "cancelled mux leaked temp files: {leftovers:?}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
 }

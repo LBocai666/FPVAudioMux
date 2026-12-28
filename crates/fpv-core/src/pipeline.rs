@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::alac::read_wav_pcm16_stereo;
 use crate::align::{
-    AlignResult, DEFAULT_RESPONSE_COMP_MS, FlylogAlignOutput, align_bbl_to_o4, align_flylog_to_o4,
+    AlignResult, DEFAULT_RESPONSE_COMP_MS, FlylogAlignOutput, align_bbl_to_o4_data,
+    align_flylog_to_o4_data,
 };
 use crate::audio_synth::{
     DronePresetId, O4FusionInput, SoundStyleId, SynthMetrics, TuningParams,
@@ -23,10 +24,11 @@ use crate::audio_synth::{
 use crate::bbl_parser::{BblData, parse_bbl};
 use crate::error::{FpvError, Result};
 use crate::flylog::{FlylogData, parse_flylog};
-use crate::mp4_mux::{MuxResult, mux_pcm16_into_dji_mp4};
+use crate::mp4_mux::{MuxResult, mux_pcm16_into_dji_mp4_cancellable};
 use crate::mp4_probe::{
     VideoInfo, parse_dji_filename_seq, parse_dji_filename_ts, probe_video_info,
 };
+use crate::o4_imu::{O4OmegaData, load_o4_omega_sequence_with_progress};
 
 const MAX_MEM_LRU: usize = 4;
 const MAX_PREVIEW_LRU: usize = 8;
@@ -152,6 +154,7 @@ pub struct PipelineEngine {
     render_owner: Mutex<String>,
     bbl_cache: Mutex<BoundedLru<FileSig, Arc<BblData>>>,
     log_cache: Mutex<BoundedLru<FileSig, Arc<FlylogData>>>,
+    o4_cache: Mutex<BoundedLru<Vec<FileSig>, Arc<O4OmegaData>>>,
     log_align_cache: Mutex<BoundedLru<LogAlignCacheKey, Arc<FlylogAlignOutput>>>,
     preview_cache: Mutex<BoundedLru<String, Arc<PreviewOutput>>>,
 }
@@ -169,6 +172,7 @@ impl PipelineEngine {
             render_owner: Mutex::new(String::new()),
             bbl_cache: Mutex::new(BoundedLru::new(MAX_MEM_LRU)),
             log_cache: Mutex::new(BoundedLru::new(MAX_MEM_LRU)),
+            o4_cache: Mutex::new(BoundedLru::new(MAX_MEM_LRU)),
             log_align_cache: Mutex::new(BoundedLru::new(MAX_MEM_LRU)),
             preview_cache: Mutex::new(BoundedLru::new(MAX_PREVIEW_LRU)),
         }
@@ -180,6 +184,10 @@ impl PipelineEngine {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.log_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.o4_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -254,12 +262,48 @@ impl PipelineEngine {
         Ok(parsed)
     }
 
+    pub fn get_cached_o4_omega(
+        &self,
+        mp4_paths: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+        mut emit: impl FnMut(&str),
+        mut progress_cb: impl FnMut(f64),
+    ) -> Result<Arc<O4OmegaData>> {
+        let mut mp4_sigs = Vec::with_capacity(mp4_paths.len());
+        for p in mp4_paths {
+            mp4_sigs.push(file_sig(p)?);
+        }
+        {
+            let mut cache = self.o4_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&mp4_sigs) {
+                emit("复用内存缓存的 O4 2000Hz 陀螺仪序列（秒出）");
+                progress_cb(1.0);
+                return Ok(hit);
+            }
+        }
+        let parsed = Arc::new(load_o4_omega_sequence_with_progress(
+            mp4_paths,
+            cancel,
+            emit,
+            progress_cb,
+        )?);
+        self.o4_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(mp4_sigs, Arc::clone(&parsed));
+        Ok(parsed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn get_cached_log_o4_align(
         &self,
         mp4_paths: &[PathBuf],
         log_path: &Path,
         parsed_log: &FlylogData,
         response_comp_ms: f64,
+        cancel: Option<&AtomicBool>,
+        mut emit: impl FnMut(&str),
+        progress_cb: impl FnMut(f64),
     ) -> Result<Arc<FlylogAlignOutput>> {
         let mut mp4_sigs = Vec::with_capacity(mp4_paths.len());
         for p in mp4_paths {
@@ -276,15 +320,16 @@ impl PipelineEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = cache.get(&key) {
+                emit("复用内存缓存的 LOG-O4 3D 对齐与坐标系矩阵（秒出）");
                 return Ok(hit);
             }
         }
-        let aligned = Arc::new(align_flylog_to_o4(
-            mp4_paths,
-            log_path,
-            Some(parsed_log),
+        let o4 = self.get_cached_o4_omega(mp4_paths, cancel, &mut emit, progress_cb)?;
+        let aligned = Arc::new(align_flylog_to_o4_data(
+            (*o4).clone(),
+            parsed_log,
             response_comp_ms,
-            |_| {},
+            emit,
         )?);
         self.log_align_cache
             .lock()
@@ -539,6 +584,9 @@ impl PipelineEngine {
                         log_path,
                         parsed_log.as_ref(),
                         resp_comp_ms,
+                        None,
+                        |_| {},
+                        |_| {},
                     ) {
                         Ok(al) => {
                             let clip_end = eff_clip
@@ -834,12 +882,36 @@ impl PipelineEngine {
                                 })?;
                             let out_mp4 = out_video_dir.join(format!("{stem}_bbl_audio.mp4"));
                             let bbl_data = self.get_cached_bbl(bbl_path)?;
-                            let mut align_res = align_bbl_to_o4(
+                            let o4 = self.get_cached_o4_omega(
                                 &mp4_paths,
-                                bbl_path,
-                                Some(bbl_data.as_ref()),
+                                Some(cancel),
                                 |m| emit_ev(PipelineEvent::Log(m.to_string())),
+                                |p| {
+                                    emit_ev(PipelineEvent::Progress {
+                                        fraction: base_frac + span_frac * (0.20 * p as f32),
+                                        stage: format!(
+                                            "({}/{total}) {display_name} [BBL · 读取 O4 陀螺仪 {:.0}%]",
+                                            idx + 1,
+                                            p * 100.0
+                                        ),
+                                        item_index: idx,
+                                        total_items: total,
+                                    });
+                                },
                             )?;
+                            emit_ev(PipelineEvent::Progress {
+                                fraction: base_frac + span_frac * 0.22,
+                                stage: format!(
+                                    "({}/{total}) {display_name} [BBL · 3D 陀螺仪互相关对齐]",
+                                    idx + 1
+                                ),
+                                item_index: idx,
+                                total_items: total,
+                            });
+                            let mut align_res =
+                                align_bbl_to_o4_data(o4.as_ref(), bbl_data.as_ref(), |m| {
+                                    emit_ev(PipelineEvent::Log(m.to_string()))
+                                })?;
                             align_res.offset_s += manual_offset_s;
                             align_res.offset_ms =
                                 (align_res.offset_s * 1000.0 * 100.0).round() / 100.0;
@@ -848,7 +920,7 @@ impl PipelineEngine {
                                 return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
                             }
                             emit_ev(PipelineEvent::Progress {
-                                fraction: base_frac + span_frac * 0.25,
+                                fraction: base_frac + span_frac * 0.28,
                                 stage: format!(
                                     "({}/{total}) {display_name} [BBL · 物理合成音频]",
                                     idx + 1
@@ -881,7 +953,7 @@ impl PipelineEngine {
                                 total_items: total,
                             });
 
-                            let mux = mux_pcm16_into_dji_mp4(
+                            let mux = mux_pcm16_into_dji_mp4_cancellable(
                                 &mp4_paths,
                                 &synth.pcm16,
                                 synth.sample_rate,
@@ -890,6 +962,7 @@ impl PipelineEngine {
                                 0.50,
                                 req.keep_versions,
                                 &bbl_data.gap_intervals,
+                                Some(cancel),
                                 |m| emit_ev(PipelineEvent::Log(m.to_string())),
                                 |p| {
                                     emit_ev(PipelineEvent::Progress {
@@ -963,12 +1036,25 @@ impl PipelineEngine {
                                 })?;
                             let out_mp4 = out_video_dir.join(format!("{stem}_log_audio.mp4"));
                             let parsed_log = self.get_cached_log(log_path)?;
-                            let al_out = align_flylog_to_o4(
+                            let al_out = self.get_cached_log_o4_align(
                                 &mp4_paths,
                                 log_path,
-                                Some(parsed_log.as_ref()),
+                                parsed_log.as_ref(),
                                 resp_comp_ms,
+                                Some(cancel),
                                 |m| emit_ev(PipelineEvent::Log(m.to_string())),
+                                |p| {
+                                    emit_ev(PipelineEvent::Progress {
+                                        fraction: base_frac + span_frac * (0.20 * p as f32),
+                                        stage: format!(
+                                            "({}/{total}) {display_name} [LOG · 读取 O4 陀螺仪 {:.0}%]",
+                                            idx + 1,
+                                            p * 100.0
+                                        ),
+                                        item_index: idx,
+                                        total_items: total,
+                                    });
+                                },
                             )?;
                             let mut align_res = al_out.align.clone();
                             align_res.offset_s += manual_offset_s;
@@ -979,7 +1065,7 @@ impl PipelineEngine {
                                 return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
                             }
                             emit_ev(PipelineEvent::Progress {
-                                fraction: base_frac + span_frac * 0.25,
+                                fraction: base_frac + span_frac * 0.28,
                                 stage: format!(
                                     "({}/{total}) {display_name} [LOG · O4 融合合成音频]",
                                     idx + 1
@@ -1019,7 +1105,7 @@ impl PipelineEngine {
                                 total_items: total,
                             });
 
-                            let mux = mux_pcm16_into_dji_mp4(
+                            let mux = mux_pcm16_into_dji_mp4_cancellable(
                                 &mp4_paths,
                                 &synth.pcm16,
                                 synth.sample_rate,
@@ -1028,6 +1114,7 @@ impl PipelineEngine {
                                 0.50,
                                 req.keep_versions,
                                 &parsed_log.gap_intervals,
+                                Some(cancel),
                                 |m| emit_ev(PipelineEvent::Log(m.to_string())),
                                 |p| {
                                     emit_ev(PipelineEvent::Progress {
@@ -1106,12 +1193,27 @@ impl PipelineEngine {
                                 item.bbl_path.as_deref().filter(|p| p.is_file())
                             {
                                 let bbl_data = self.get_cached_bbl(bbl_p)?;
-                                let mut al = align_bbl_to_o4(
+                                let o4 = self.get_cached_o4_omega(
                                     &mp4_paths,
-                                    bbl_p,
-                                    Some(bbl_data.as_ref()),
+                                    Some(cancel),
                                     |m| emit_ev(PipelineEvent::Log(m.to_string())),
+                                    |p| {
+                                        emit_ev(PipelineEvent::Progress {
+                                            fraction: base_frac + span_frac * (0.30 * p as f32),
+                                            stage: format!(
+                                                "({}/{total}) {display_name} [外部 WAV · 读取 O4 陀螺仪 {:.0}%]",
+                                                idx + 1,
+                                                p * 100.0
+                                            ),
+                                            item_index: idx,
+                                            total_items: total,
+                                        });
+                                    },
                                 )?;
+                                let mut al =
+                                    align_bbl_to_o4_data(o4.as_ref(), bbl_data.as_ref(), |m| {
+                                        emit_ev(PipelineEvent::Log(m.to_string()))
+                                    })?;
                                 al.offset_s += manual_offset_s;
                                 al.offset_ms = (al.offset_s * 1000.0 * 100.0).round() / 100.0;
                                 let off = al.offset_s;
@@ -1120,14 +1222,27 @@ impl PipelineEngine {
                                 item.log_path.as_deref().filter(|p| p.is_file())
                             {
                                 let parsed_log = self.get_cached_log(log_p)?;
-                                let al_out = align_flylog_to_o4(
+                                let al_out = self.get_cached_log_o4_align(
                                     &mp4_paths,
                                     log_p,
-                                    Some(parsed_log.as_ref()),
+                                    parsed_log.as_ref(),
                                     resp_comp_ms,
+                                    Some(cancel),
                                     |m| emit_ev(PipelineEvent::Log(m.to_string())),
+                                    |p| {
+                                        emit_ev(PipelineEvent::Progress {
+                                            fraction: base_frac + span_frac * (0.30 * p as f32),
+                                            stage: format!(
+                                                "({}/{total}) {display_name} [外部 WAV · 读取 O4 陀螺仪 {:.0}%]",
+                                                idx + 1,
+                                                p * 100.0
+                                            ),
+                                            item_index: idx,
+                                            total_items: total,
+                                        });
+                                    },
                                 )?;
-                                let mut al = al_out.align;
+                                let mut al = al_out.align.clone();
                                 al.offset_s += manual_offset_s;
                                 al.offset_ms = (al.offset_s * 1000.0 * 100.0).round() / 100.0;
                                 let off = al.offset_s;
@@ -1153,7 +1268,7 @@ impl PipelineEngine {
                                 total_items: total,
                             });
 
-                            let mux = mux_pcm16_into_dji_mp4(
+                            let mux = mux_pcm16_into_dji_mp4_cancellable(
                                 &mp4_paths,
                                 &pcm16,
                                 sr,
@@ -1162,6 +1277,7 @@ impl PipelineEngine {
                                 0.50,
                                 req.keep_versions,
                                 &gaps,
+                                Some(cancel),
                                 |m| emit_ev(PipelineEvent::Log(m.to_string())),
                                 |p| {
                                     emit_ev(PipelineEvent::Progress {

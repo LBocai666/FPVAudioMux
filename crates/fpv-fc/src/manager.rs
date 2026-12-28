@@ -159,6 +159,9 @@ pub struct FcBlackboxManager {
     msc: Arc<dyn MscBackend>,
     timings: ManagerTimings,
     state: Arc<Mutex<SharedState>>,
+    /// Serializes direct COM-port / MSC-volume hardware operations so background status
+    /// polling never contends with `enter_msc`, `export_selected`, `eject_msc`, or `start_erase_flash`.
+    io_lock: Arc<Mutex<()>>,
 }
 
 impl FcBlackboxManager {
@@ -176,6 +179,7 @@ impl FcBlackboxManager {
                 erase: EraseState::default(),
                 last_export: None,
             })),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -221,6 +225,35 @@ impl FcBlackboxManager {
             EraseStatus::Idle => {}
         }
 
+        // Serialize hardware probes with active FC/MSC operations to prevent Win32 COM
+        // `ERROR_ACCESS_DENIED` or `FSCTL_LOCK_VOLUME` handle contention.
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check erase status in case `start_erase_flash` transitioned while waiting for `io_lock`.
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.erase.status {
+                EraseStatus::Erasing => {
+                    return FcStatus::Erasing {
+                        erase: st.erase.clone(),
+                        last_export: st.last_export.clone(),
+                    };
+                }
+                EraseStatus::Done => {
+                    return FcStatus::EraseDone {
+                        erase: st.erase.clone(),
+                        last_export: st.last_export.clone(),
+                    };
+                }
+                EraseStatus::Error => {
+                    return FcStatus::EraseError {
+                        erase: st.erase.clone(),
+                        last_export: st.last_export.clone(),
+                    };
+                }
+                EraseStatus::Idle => {}
+            }
+        }
+
         if let Some(msc) = detect_msc_drive(self.msc.as_ref()) {
             return FcStatus::MscMounted {
                 msc,
@@ -251,6 +284,7 @@ impl FcBlackboxManager {
 
     /// Verify `BTFL` identity + disarmed + flash supported, then send `MSP_REBOOT(MSC)`.
     pub fn enter_msc(&self, expected_port: Option<&str>) -> Result<EnterMscResult> {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.erase.status == EraseStatus::Erasing {
@@ -323,6 +357,7 @@ impl FcBlackboxManager {
         if drive.trim().is_empty() {
             return Err(FcError::InvalidInput("缺少飞控 U 盘路径".into()));
         }
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(msc) = detect_msc_drive(self.msc.as_ref()) else {
             return Err(FcError::Io(
                 "未检测到已挂载的飞控 U 盘，请先进入 U 盘模式".into(),
@@ -357,6 +392,7 @@ impl FcBlackboxManager {
         if drive.trim().is_empty() {
             return Err(FcError::InvalidInput("缺少飞控 U 盘路径".into()));
         }
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(msc) = detect_msc_drive(self.msc.as_ref()) else {
             return Err(FcError::Io("未检测到已挂载的飞控 U 盘".into()));
         };
@@ -389,6 +425,10 @@ impl FcBlackboxManager {
             ));
         }
 
+        // Hold `io_lock` across the entire check -> probe -> MSP_DATAFLASH_ERASE -> state transition
+        // sequence so two concurrent calls can NEVER both transmit `MSP_DATAFLASH_ERASE`, and
+        // `get_status()` can NEVER touch the COM port mid-transition.
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.erase.status == EraseStatus::Erasing {

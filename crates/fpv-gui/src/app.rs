@@ -63,6 +63,7 @@ enum JobBgMsg {
 
 pub struct FpvAudioMuxApp {
     config: AppConfig,
+    persist_config: bool,
     engine: Arc<PipelineEngine>,
     player: PreviewAudioPlayer,
     fc_modal: FcModalState,
@@ -133,6 +134,7 @@ impl FpvAudioMuxApp {
 
         Self {
             config,
+            persist_config: true,
             engine: Arc::new(PipelineEngine::new()),
             player: PreviewAudioPlayer::new(),
             fc_modal: FcModalState::default(),
@@ -178,7 +180,9 @@ impl FpvAudioMuxApp {
     }
 
     fn save_config_quietly(&self) {
-        let _ = self.config.save_default();
+        if self.persist_config {
+            let _ = self.config.save_default();
+        }
     }
 
     fn mark_audio_params_changed(&mut self) {
@@ -210,6 +214,7 @@ impl FpvAudioMuxApp {
         self.mode = AppMode::Single;
         let mut added_videos = Vec::new();
         let mut notes = Vec::new();
+        let mut warnings = Vec::new();
 
         for p in paths {
             if !p.is_file() {
@@ -232,10 +237,7 @@ impl FpvAudioMuxApp {
                         }
                         self.preview_stale = self.preview_output.is_some();
                     } else {
-                        self.toast = Some((
-                            ACCENT_AMBER,
-                            format!("忽略无效黑匣子 {}: {}", meta.name, meta.reason),
-                        ));
+                        warnings.push(format!("忽略无效黑匣子 {}: {}", meta.name, meta.reason));
                     }
                 }
                 "log" => {
@@ -248,10 +250,7 @@ impl FpvAudioMuxApp {
                         }
                         self.preview_stale = self.preview_output.is_some();
                     } else {
-                        self.toast = Some((
-                            ACCENT_AMBER,
-                            format!("忽略无效遥控日志 {}: {}", meta.name, meta.reason),
-                        ));
+                        warnings.push(format!("忽略无效遥控日志 {}: {}", meta.name, meta.reason));
                     }
                 }
                 "wav" => {
@@ -264,30 +263,56 @@ impl FpvAudioMuxApp {
                     self.single_external_wav = Some(p.clone());
                 }
                 _ => {
-                    self.toast = Some((
-                        ACCENT_AMBER,
-                        format!(
-                            "跳过不支持的文件格式: {}",
-                            p.file_name()
-                                .map(|s| s.to_string_lossy())
-                                .unwrap_or_default()
-                        ),
+                    warnings.push(format!(
+                        "跳过不支持的文件格式: {}",
+                        p.file_name()
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default()
                     ));
                 }
             }
         }
 
         if !added_videos.is_empty() {
-            self.add_single_videos(&added_videos);
-            notes.push(format!("已载入 {} 个视频段", added_videos.len()));
+            let (accepted_new, vid_warnings) = self.add_single_videos(&added_videos);
+            if accepted_new > 0 {
+                notes.push(format!("已载入 {accepted_new} 个有效原片"));
+            } else if vid_warnings.is_empty() {
+                notes.push("所选视频已在列表中".to_string());
+            }
+            warnings.extend(vid_warnings);
         }
-        if !notes.is_empty() {
-            self.toast = Some((ACCENT_SKY, notes.join(" · ")));
+
+        match (notes.is_empty(), warnings.is_empty()) {
+            (false, true) => {
+                self.toast = Some((ACCENT_SKY, notes.join(" · ")));
+            }
+            (true, false) => {
+                self.toast = Some((ACCENT_AMBER, warnings.join("；")));
+            }
+            (false, false) => {
+                self.toast = Some((
+                    ACCENT_AMBER,
+                    format!("{}（注意：{}）", notes.join(" · "), warnings.join("；")),
+                ));
+            }
+            (true, true) => {}
         }
         self.save_config_quietly();
     }
 
-    fn add_single_videos(&mut self, new_paths: &[PathBuf]) {
+    fn add_single_videos(&mut self, new_paths: &[PathBuf]) -> (usize, Vec<String>) {
+        let prev_keys: std::collections::HashSet<String> = self
+            .single_videos
+            .iter()
+            .map(|v| {
+                std::fs::canonicalize(&v.path)
+                    .unwrap_or_else(|_| PathBuf::from(&v.path))
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_ascii_lowercase()
+            })
+            .collect();
         let mut combined: Vec<PathBuf> = self
             .single_videos
             .iter()
@@ -297,36 +322,65 @@ impl FpvAudioMuxApp {
         let sorted = normalize_mp4_paths(&combined);
 
         let mut probed = Vec::new();
+        let mut warnings = Vec::new();
+        let mut accepted_new = 0usize;
         for p in sorted {
             match probe_video_info(&p) {
                 Ok(vi) => {
                     if !vi.has_djmd {
-                        self.toast = Some((
-                            ACCENT_AMBER,
-                            format!(
-                                "已拦截 {}: 不含 DJI djmd 陀螺仪轨（如眼镜录屏，请改选天空端原片）",
-                                vi.name
-                            ),
+                        warnings.push(format!(
+                            "已拦截 {}: 不含 DJI djmd 陀螺仪轨（如眼镜录屏，请改选天空端原片）",
+                            vi.name
                         ));
                         continue;
                     }
                     if vi.has_audio {
-                        self.toast = Some((
-                            ACCENT_AMBER,
-                            format!("已拦截 {}: 已包含音轨，请使用天空端无声原片", vi.name),
+                        warnings.push(format!(
+                            "已拦截 {}: 已包含音轨，请使用天空端无声原片",
+                            vi.name
                         ));
                         continue;
+                    }
+                    let key = std::fs::canonicalize(&vi.path)
+                        .unwrap_or_else(|_| PathBuf::from(&vi.path))
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_ascii_lowercase();
+                    if !prev_keys.contains(&key) {
+                        accepted_new += 1;
                     }
                     probed.push(vi);
                 }
                 Err(e) => {
-                    self.toast = Some((ACCENT_RED, format!("探测视频失败: {e}")));
+                    let fname = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.display().to_string());
+                    warnings.push(format!("探测 {fname} 失败: {e}"));
                 }
             }
         }
         self.single_videos = probed;
-        if self.preview_output.is_some() {
+        if accepted_new > 0 && self.preview_output.is_some() {
             self.preview_stale = true;
+        }
+        (accepted_new, warnings)
+    }
+
+    fn add_single_videos_with_toast(&mut self, new_paths: &[PathBuf]) {
+        let (accepted_new, warnings) = self.add_single_videos(new_paths);
+        if !warnings.is_empty() {
+            let msg = if accepted_new > 0 {
+                format!(
+                    "已载入 {accepted_new} 个有效原片（注意：{}）",
+                    warnings.join("；")
+                )
+            } else {
+                warnings.join("；")
+            };
+            self.toast = Some((ACCENT_AMBER, msg));
+        } else if accepted_new > 0 {
+            self.toast = Some((ACCENT_SKY, format!("已载入 {accepted_new} 个有效原片")));
         }
     }
 
@@ -365,6 +419,7 @@ impl FpvAudioMuxApp {
         }
         let old_pair = scan.pairs.remove(pair_idx);
         let segs = old_pair.video.segments;
+        let added_rows = segs.len().saturating_sub(1);
         let mut inserted = Vec::with_capacity(segs.len());
         for (k, seg) in segs.into_iter().enumerate() {
             let vg = build_video_group(vec![seg]);
@@ -380,6 +435,11 @@ impl FpvAudioMuxApp {
         }
         for (offset, p) in inserted.into_iter().enumerate() {
             scan.pairs.insert(pair_idx + offset, p);
+        }
+        if pair_idx < self.batch_preview_idx {
+            self.batch_preview_idx += added_rows;
+        } else if pair_idx == self.batch_preview_idx && self.preview_output.is_some() {
+            self.preview_stale = true;
         }
         self.toast = Some((
             ACCENT_SKY,
@@ -538,6 +598,13 @@ impl FpvAudioMuxApp {
         if self.job_running {
             return;
         }
+        if self.preview_in_flight {
+            self.toast = Some((
+                ACCENT_AMBER,
+                "试听正在渲染中，请稍候 0.2 秒待试听结束后再开始生成".into(),
+            ));
+            return;
+        }
         let items = match self.build_pipeline_items() {
             Ok(v) => v,
             Err(msg) => {
@@ -609,9 +676,36 @@ impl FpvAudioMuxApp {
                 }
                 self.batch_scanning = false;
                 match result {
-                    Ok(scan) => {
+                    Ok(mut scan) => {
+                        // Auto-align route_mode when folder only contains one log family
+                        if scan.all_bbls.is_empty()
+                            && !scan.all_logs.is_empty()
+                            && self.config.route_mode == RouteMode::Bbl
+                        {
+                            self.config.route_mode = RouteMode::Log;
+                            self.save_config_quietly();
+                        } else if scan.all_logs.is_empty()
+                            && !scan.all_bbls.is_empty()
+                            && self.config.route_mode == RouteMode::Log
+                        {
+                            self.config.route_mode = RouteMode::Bbl;
+                            self.save_config_quietly();
+                        }
+                        // Ensure default checked state matches active route_mode
+                        for p in &mut scan.pairs {
+                            p.checked = match self.config.route_mode {
+                                RouteMode::Bbl => p.bbl_confident,
+                                RouteMode::Log => p.log_confident,
+                                RouteMode::Both => p.bbl_confident || p.log_confident,
+                            };
+                        }
                         let checked_n = scan.pairs.iter().filter(|p| p.checked).count();
                         let merged_n = scan.pairs.iter().filter(|p| p.video.is_merged).count();
+                        let first_prev = scan
+                            .pairs
+                            .iter()
+                            .position(|p| p.checked || p.bbl.is_some() || p.log.is_some())
+                            .unwrap_or(0);
                         let mut msg = format!(
                             "扫描完成：发现 {} 组 O4 视频（默认勾选 {} 组高置信度配对）",
                             scan.pairs.len(),
@@ -622,7 +716,10 @@ impl FpvAudioMuxApp {
                         }
                         self.toast = Some((ACCENT_GREEN, msg));
                         self.batch_scan = Some(scan);
-                        self.batch_preview_idx = 0;
+                        self.batch_preview_idx = first_prev;
+                        if self.preview_output.is_some() {
+                            self.preview_stale = true;
+                        }
                     }
                     Err(e) => {
                         self.toast = Some((ACCENT_RED, format!("扫描文件夹失败: {e}")));
@@ -641,9 +738,12 @@ impl FpvAudioMuxApp {
                     Ok(out) => {
                         self.preview_error = None;
                         self.preview_stale = false;
-                        if let Err(e) =
-                            self.player
-                                .load_and_play(Arc::clone(&out.pcm16), out.sample_rate, true)
+                        if !self.job_running
+                            && let Err(e) = self.player.load_and_play(
+                                Arc::clone(&out.pcm16),
+                                out.sample_rate,
+                                true,
+                            )
                         {
                             self.preview_error = Some(e);
                         }
@@ -795,8 +895,11 @@ impl FpvAudioMuxApp {
                                         Stroke::NONE
                                     })
                                     .corner_radius(CornerRadius::same(6));
-                                    if ui.add(btn).clicked() {
+                                    if ui.add(btn).clicked() && self.mode != m {
                                         self.mode = m;
+                                        if self.preview_output.is_some() {
+                                            self.preview_stale = true;
+                                        }
                                     }
                                 }
                             });
@@ -866,7 +969,10 @@ impl FpvAudioMuxApp {
                             self.single_bbl = None;
                             self.single_log = None;
                             self.single_external_wav = None;
+                            self.preview_req_id = self.preview_req_id.wrapping_add(1);
+                            self.preview_in_flight = false;
                             self.preview_output = None;
+                            self.preview_error = None;
                             self.preview_stale = false;
                             self.player.stop();
                         }
@@ -917,7 +1023,7 @@ impl FpvAudioMuxApp {
                                         .add_filter("DJI 视频", &["mp4", "mov"])
                                         .pick_files()
                                 {
-                                    self.add_single_videos(&files);
+                                    self.add_single_videos_with_toast(&files);
                                 }
                                 if ui.button("选择黑匣子 (.bbl)").clicked()
                                     && let Some(f) = rfd::FileDialog::new()
@@ -996,7 +1102,7 @@ impl FpvAudioMuxApp {
                                         .add_filter("DJI 视频", &["mp4", "mov"])
                                         .pick_files()
                                 {
-                                    self.add_single_videos(&files);
+                                    self.add_single_videos_with_toast(&files);
                                 }
                             });
                         });
@@ -1014,7 +1120,12 @@ impl FpvAudioMuxApp {
                             let total_sz: u64 = self.single_videos.iter().map(|v| v.size).sum();
                             for (i, v) in self.single_videos.iter().enumerate() {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&v.name).monospace().size(12.5));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&v.name).monospace().size(12.5),
+                                        )
+                                        .truncate(),
+                                    );
                                     ui.label(
                                         RichText::new(format!(
                                             "{} · {}",
@@ -1198,13 +1309,19 @@ impl FpvAudioMuxApp {
                 ui.label(RichText::new("素材目录：").color(TEXT_SECONDARY));
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut self.batch_folder)
-                        .desired_width((ui.available_width() - 280.0).max(220.0))
+                        .desired_width((ui.available_width() - 310.0).max(200.0))
                         .hint_text("可直接拖入整个飞行素材文件夹..."),
                 );
                 if te.changed() {
-                    // Invalidate stale scan immediately when directory path changes
+                    // Invalidate stale scan immediately when directory path changes so old pairs
+                    // from a previous folder can never be executed by mistake.
                     self.batch_scan_id = self.batch_scan_id.wrapping_add(1);
                     self.batch_scanning = false;
+                    self.batch_scan = None;
+                    self.batch_preview_idx = 0;
+                    if self.preview_output.is_some() {
+                        self.preview_stale = true;
+                    }
                 }
                 if ui.button("浏览目录...").clicked()
                     && let Some(dir) = rfd::FileDialog::new()
@@ -1305,7 +1422,11 @@ impl FpvAudioMuxApp {
             if let Some(ref mut scan) = self.batch_scan {
                 if select_all {
                     for p in &mut scan.pairs {
-                        p.checked = p.bbl.is_some() || p.log.is_some();
+                        p.checked = match self.config.route_mode {
+                            RouteMode::Bbl => p.bbl.is_some(),
+                            RouteMode::Log => p.log.is_some(),
+                            RouteMode::Both => p.bbl.is_some() || p.log.is_some(),
+                        };
                     }
                 }
                 if select_none {
@@ -1315,198 +1436,244 @@ impl FpvAudioMuxApp {
                 }
 
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(210.0)
-                    .show(ui, |ui| {
-                        for (idx, pair) in scan.pairs.iter_mut().enumerate() {
-                            let is_preview_sel = self.batch_preview_idx == idx;
-                            Frame::new()
-                                .fill(if is_preview_sel {
-                                    Color32::from_rgb(28, 38, 52)
-                                } else {
-                                    BG_CARD_ALT
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if is_preview_sel {
-                                        BORDER_ACTIVE
+                if scan.pairs.is_empty() {
+                    subcard_frame().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "该目录下未发现含 DJI djmd 陀螺仪轨的无声天空端原片（眼镜录屏与已合成文件已自动过滤）。",
+                            )
+                            .color(TEXT_SECONDARY)
+                            .size(12.5),
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            for (idx, pair) in scan.pairs.iter_mut().enumerate() {
+                                let is_preview_sel = self.batch_preview_idx == idx;
+                                Frame::new()
+                                    .fill(if is_preview_sel {
+                                        Color32::from_rgb(28, 38, 52)
                                     } else {
-                                        BORDER_SUBTLE
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(10, 7))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.checkbox(&mut pair.checked, "");
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                let has_any_log =
-                                                    pair.bbl.is_some() || pair.log.is_some();
-                                                let is_conf =
-                                                    pair.bbl_confident || pair.log_confident;
-                                                if is_conf {
-                                                    badge(
-                                                        ui,
-                                                        "已匹配",
-                                                        ACCENT_GREEN,
-                                                        ACCENT_GREEN_BG,
+                                        BG_CARD_ALT
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if is_preview_sel {
+                                            BORDER_ACTIVE
+                                        } else {
+                                            BORDER_SUBTLE
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(&mut pair.checked, "");
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    let has_any_log =
+                                                        pair.bbl.is_some() || pair.log.is_some();
+                                                    let is_conf =
+                                                        pair.bbl_confident || pair.log_confident;
+                                                    if is_conf {
+                                                        badge(
+                                                            ui,
+                                                            "已匹配",
+                                                            ACCENT_GREEN,
+                                                            ACCENT_GREEN_BG,
+                                                        );
+                                                    } else if has_any_log {
+                                                        badge(
+                                                            ui,
+                                                            "待核对",
+                                                            ACCENT_AMBER,
+                                                            ACCENT_AMBER_BG,
+                                                        );
+                                                    } else {
+                                                        badge(ui, "未匹配", TEXT_MUTED, BG_INPUT);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&pair.video.name)
+                                                            .strong()
+                                                            .size(12.5),
                                                     );
-                                                } else if has_any_log {
-                                                    badge(
-                                                        ui,
-                                                        "待核对",
-                                                        ACCENT_AMBER,
-                                                        ACCENT_AMBER_BG,
-                                                    );
-                                                } else {
-                                                    badge(ui, "未匹配", TEXT_MUTED, BG_INPUT);
-                                                }
-                                                ui.label(
-                                                    RichText::new(&pair.video.name)
-                                                        .strong()
-                                                        .size(12.5),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {}",
-                                                        format_duration(pair.video.duration_s),
-                                                        format_bytes(pair.video.size)
-                                                    ))
-                                                    .color(TEXT_MUTED)
-                                                    .size(11.5),
-                                                );
-                                                if pair.video.is_merged
-                                                    && ui
-                                                        .small_button("拆分为独立段")
-                                                        .on_hover_text(
-                                                            "将自动合并的分段拆开单独处理",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    split_request = Some(idx);
-                                                }
-                                                if ui
-                                                    .selectable_label(
-                                                        is_preview_sel,
-                                                        "设为试听样本",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.batch_preview_idx = idx;
-                                                    self.preview_stale =
-                                                        self.preview_output.is_some();
-                                                }
-                                            });
-                                            ui.horizontal(|ui| {
-                                                // BBL picker
-                                                let cur_bbl = pair
-                                                    .bbl
-                                                    .as_ref()
-                                                    .map(|b| b.name.clone())
-                                                    .unwrap_or_else(|| "（未配对 BBL）".into());
-                                                egui::ComboBox::from_id_salt(("batch_bbl", idx))
-                                                    .selected_text(format!("BBL: {cur_bbl}"))
-                                                    .width(190.0)
-                                                    .show_ui(ui, |ui| {
-                                                        if ui
-                                                            .selectable_label(
-                                                                pair.bbl.is_none(),
-                                                                "（不选 BBL）",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            pair.bbl = None;
-                                                            pair.bbl_confident = false;
-                                                        }
-                                                        for b in &all_bbls {
-                                                            let sel = pair
-                                                                .bbl
-                                                                .as_ref()
-                                                                .is_some_and(|x| x.path == b.path);
-                                                            let lbl = format!(
-                                                                "{} ({})",
-                                                                b.name,
-                                                                b.duration_s
-                                                                    .map(format_duration)
-                                                                    .unwrap_or_else(|| "?".into())
-                                                            );
-                                                            if ui
-                                                                .selectable_label(sel, lbl)
-                                                                .clicked()
-                                                            {
-                                                                pair.bbl = Some(b.clone());
-                                                                pair.bbl_confident = true;
-                                                                pair.checked = true;
-                                                                if is_preview_sel
-                                                                    && self.preview_output.is_some()
-                                                                {
-                                                                    self.preview_stale = true;
-                                                                }
-                                                            }
-                                                        }
-                                                    });
-
-                                                // LOG picker
-                                                let cur_log = pair
-                                                    .log
-                                                    .as_ref()
-                                                    .map(|l| l.name.clone())
-                                                    .unwrap_or_else(|| "（未配对 LOG）".into());
-                                                egui::ComboBox::from_id_salt(("batch_log", idx))
-                                                    .selected_text(format!("LOG: {cur_log}"))
-                                                    .width(190.0)
-                                                    .show_ui(ui, |ui| {
-                                                        if ui
-                                                            .selectable_label(
-                                                                pair.log.is_none(),
-                                                                "（不选 LOG）",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            pair.log = None;
-                                                            pair.log_confident = false;
-                                                        }
-                                                        for l in &all_logs {
-                                                            let sel = pair
-                                                                .log
-                                                                .as_ref()
-                                                                .is_some_and(|x| x.path == l.path);
-                                                            let lbl = format!(
-                                                                "{} ({})",
-                                                                l.name,
-                                                                l.duration_s
-                                                                    .map(format_duration)
-                                                                    .unwrap_or_else(|| "?".into())
-                                                            );
-                                                            if ui
-                                                                .selectable_label(sel, lbl)
-                                                                .clicked()
-                                                            {
-                                                                pair.log = Some(l.clone());
-                                                                pair.log_confident = true;
-                                                                pair.checked = true;
-                                                                if is_preview_sel
-                                                                    && self.preview_output.is_some()
-                                                                {
-                                                                    self.preview_stale = true;
-                                                                }
-                                                            }
-                                                        }
-                                                    });
-
-                                                ui.label(
-                                                    RichText::new(&pair.note)
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {}",
+                                                            format_duration(pair.video.duration_s),
+                                                            format_bytes(pair.video.size)
+                                                        ))
                                                         .color(TEXT_MUTED)
                                                         .size(11.5),
-                                                );
+                                                    );
+                                                    if pair.video.is_merged
+                                                        && ui
+                                                            .small_button("拆分为独立段")
+                                                            .on_hover_text(
+                                                                "将自动合并的分段拆开单独处理",
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        split_request = Some(idx);
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            is_preview_sel,
+                                                            "设为试听样本",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.batch_preview_idx = idx;
+                                                        self.preview_stale =
+                                                            self.preview_output.is_some();
+                                                    }
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    // BBL picker
+                                                    let cur_bbl = pair
+                                                        .bbl
+                                                        .as_ref()
+                                                        .map(|b| b.name.clone())
+                                                        .unwrap_or_else(|| "（未配对 BBL）".into());
+                                                    egui::ComboBox::from_id_salt(("batch_bbl", idx))
+                                                        .selected_text(format!("BBL: {cur_bbl}"))
+                                                        .width(190.0)
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    pair.bbl.is_none(),
+                                                                    "（不选 BBL）",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                pair.bbl = None;
+                                                                pair.bbl_confident = false;
+                                                                if pair.log.is_none()
+                                                                    || self.config.route_mode
+                                                                        == RouteMode::Bbl
+                                                                {
+                                                                    pair.checked = false;
+                                                                }
+                                                                if is_preview_sel
+                                                                    && self.preview_output.is_some()
+                                                                {
+                                                                    self.preview_stale = true;
+                                                                }
+                                                            }
+                                                            for b in &all_bbls {
+                                                                let sel = pair
+                                                                    .bbl
+                                                                    .as_ref()
+                                                                    .is_some_and(|x| {
+                                                                        x.path == b.path
+                                                                    });
+                                                                let lbl = format!(
+                                                                    "{} ({})",
+                                                                    b.name,
+                                                                    b.duration_s
+                                                                        .map(format_duration)
+                                                                        .unwrap_or_else(|| {
+                                                                            "?".into()
+                                                                        })
+                                                                );
+                                                                if ui
+                                                                    .selectable_label(sel, lbl)
+                                                                    .clicked()
+                                                                {
+                                                                    pair.bbl = Some(b.clone());
+                                                                    pair.bbl_confident = true;
+                                                                    pair.checked = true;
+                                                                    if is_preview_sel
+                                                                        && self
+                                                                            .preview_output
+                                                                            .is_some()
+                                                                    {
+                                                                        self.preview_stale = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
+
+                                                    // LOG picker
+                                                    let cur_log = pair
+                                                        .log
+                                                        .as_ref()
+                                                        .map(|l| l.name.clone())
+                                                        .unwrap_or_else(|| "（未配对 LOG）".into());
+                                                    egui::ComboBox::from_id_salt(("batch_log", idx))
+                                                        .selected_text(format!("LOG: {cur_log}"))
+                                                        .width(190.0)
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    pair.log.is_none(),
+                                                                    "（不选 LOG）",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                pair.log = None;
+                                                                pair.log_confident = false;
+                                                                if pair.bbl.is_none()
+                                                                    || self.config.route_mode
+                                                                        == RouteMode::Log
+                                                                {
+                                                                    pair.checked = false;
+                                                                }
+                                                                if is_preview_sel
+                                                                    && self.preview_output.is_some()
+                                                                {
+                                                                    self.preview_stale = true;
+                                                                }
+                                                            }
+                                                            for l in &all_logs {
+                                                                let sel = pair
+                                                                    .log
+                                                                    .as_ref()
+                                                                    .is_some_and(|x| {
+                                                                        x.path == l.path
+                                                                    });
+                                                                let lbl = format!(
+                                                                    "{} ({})",
+                                                                    l.name,
+                                                                    l.duration_s
+                                                                        .map(format_duration)
+                                                                        .unwrap_or_else(|| {
+                                                                            "?".into()
+                                                                        })
+                                                                );
+                                                                if ui
+                                                                    .selectable_label(sel, lbl)
+                                                                    .clicked()
+                                                                {
+                                                                    pair.log = Some(l.clone());
+                                                                    pair.log_confident = true;
+                                                                    pair.checked = true;
+                                                                    if is_preview_sel
+                                                                        && self
+                                                                            .preview_output
+                                                                            .is_some()
+                                                                    {
+                                                                        self.preview_stale = true;
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
+
+                                                    ui.label(
+                                                        RichText::new(&pair.note)
+                                                            .color(TEXT_MUTED)
+                                                            .size(11.5),
+                                                    );
+                                                });
                                             });
                                         });
                                     });
-                                });
-                            ui.add_space(4.0);
-                        }
-                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
             }
 
             if let Some(s_idx) = split_request {
@@ -1776,7 +1943,11 @@ impl FpvAudioMuxApp {
                 }
 
                 let synth_label = if self.preview_in_flight {
-                    "正在合成试听..."
+                    if self.preview_full_mode {
+                        "正在合成整片试听..."
+                    } else {
+                        "正在合成 20s 试听..."
+                    }
                 } else if self.preview_output.is_some() {
                     "刷新 20s 活跃段试听"
                 } else {
@@ -1974,12 +2145,14 @@ impl FpvAudioMuxApp {
         let width = ui.available_width().max(200.0);
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(width, desired_h), Sense::click_and_drag());
+        let pad_x = 8.0;
+        let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
 
-        // Handle click / drag scrubbing immediately on the live lock-free audio cursor
+        // Handle click / drag scrubbing aligned pixel-exact with drawn bars and playhead
         if (resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let frac = ((pos.x - (rect.left() + pad_x)) / inner_w).clamp(0.0, 1.0);
             self.player.seek_fraction(frac);
         }
 
@@ -2000,8 +2173,6 @@ impl FpvAudioMuxApp {
         );
 
         let progress = self.player.progress_01();
-        let pad_x = 8.0;
-        let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
         let center_y = rect.center().y;
         let max_half_h = (rect.height() * 0.42).max(4.0);
         let playhead_x = rect.left() + pad_x + inner_w * progress;
@@ -2036,14 +2207,15 @@ impl FpvAudioMuxApp {
             Stroke::new(2.0, Color32::WHITE),
         );
 
-        // Hover preview cursor + timestamp tooltip
+        // Hover preview cursor + timestamp tooltip (aligned with inner waveform span)
         if let Some(hpos) = resp.hover_pos() {
-            let hf = ((hpos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let hf = ((hpos.x - (rect.left() + pad_x)) / inner_w).clamp(0.0, 1.0);
+            let hover_x = rect.left() + pad_x + inner_w * hf;
             let hover_s = hf as f64 * self.player.duration_s();
             painter.line_segment(
                 [
-                    Pos2::new(hpos.x, rect.top() + 3.0),
-                    Pos2::new(hpos.x, rect.bottom() - 3.0),
+                    Pos2::new(hover_x, rect.top() + 3.0),
+                    Pos2::new(hover_x, rect.bottom() - 3.0),
                 ],
                 Stroke::new(1.0, ACCENT_AMBER.linear_multiply(0.8)),
             );
@@ -2105,17 +2277,21 @@ impl FpvAudioMuxApp {
                         let mut val = self.config.tuning.get_by_key(meta.key);
                         let is_mod = (val - def_v).abs() > 1e-4;
 
-                        // Label with hover plain-Chinese explanation
+                        // Label with hover plain-Chinese explanation + working double-click reset
                         let lbl = ui
-                            .label(
-                                RichText::new(if is_mod {
-                                    format!("● {}", meta.label)
-                                } else {
-                                    meta.label.to_string()
-                                })
-                                .color(if is_mod { ACCENT_AMBER } else { TEXT_PRIMARY })
-                                .size(12.5),
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(if is_mod {
+                                        format!("● {}", meta.label)
+                                    } else {
+                                        meta.label.to_string()
+                                    })
+                                    .color(if is_mod { ACCENT_AMBER } else { TEXT_PRIMARY })
+                                    .size(12.5),
+                                )
+                                .sense(Sense::click()),
                             )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_ui(|ui| {
                                 ui.set_max_width(350.0);
                                 ui.label(RichText::new(meta.label).strong().color(ACCENT_SKY));
@@ -2135,7 +2311,7 @@ impl FpvAudioMuxApp {
                                 );
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new("提示：双击右侧滑块可恢复此项默认值")
+                                    RichText::new("提示：双击名称或右侧滑块可恢复此项默认值")
                                         .color(TEXT_MUTED)
                                         .size(11.0),
                                 );
@@ -2144,7 +2320,8 @@ impl FpvAudioMuxApp {
                             reset_key = Some(meta.key);
                         }
 
-                        // Slider with double-click single reset
+                        // Slider allocates Sense::drag() only in egui; upgrade with Sense::click()
+                        // so double-clicking the slider track actually fires and resets the slider!
                         let slider_resp = ui
                             .add(
                                 egui::Slider::new(&mut val, meta.min..=meta.max)
@@ -2152,10 +2329,12 @@ impl FpvAudioMuxApp {
                                     .show_value(false),
                             )
                             .on_hover_text("拖动调节 · 双击恢复当前风格默认");
+                        let slider_changed = slider_resp.changed();
+                        let slider_dbl = slider_resp.interact(Sense::click()).double_clicked();
 
-                        if slider_resp.double_clicked() {
+                        if slider_dbl {
                             reset_key = Some(meta.key);
-                        } else if slider_resp.changed() {
+                        } else if slider_changed {
                             self.config.tuning.set_by_key(meta.key, val);
                             changed_any = true;
                         }
@@ -2410,7 +2589,8 @@ impl FpvAudioMuxApp {
                 })
                 .stroke(Stroke::new(1.2, ACCENT_SKY));
 
-                if ui.add_enabled(!self.job_running, primary_btn).clicked() {
+                let can_start_job = !self.job_running && !self.preview_in_flight;
+                if ui.add_enabled(can_start_job, primary_btn).clicked() {
                     self.start_pipeline_job(ctx);
                 }
 
@@ -2635,14 +2815,18 @@ impl eframe::App for FpvAudioMuxApp {
             self.player.toggle_play_pause();
         }
 
-        // Handle OS file drops anywhere in window
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
+        // Handle OS file drops anywhere in window (ignored while FC modal is open)
+        let dropped: Vec<PathBuf> = if self.fc_modal.open {
+            Vec::new()
+        } else {
+            ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect()
+            })
+        };
         if !dropped.is_empty() {
             self.ingest_dropped_paths(&dropped, &ctx);
         }
@@ -2791,12 +2975,18 @@ fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     na == nb
 }
 
+fn build_explorer_select_args(file_path: &str) -> (String, String) {
+    let clean = file_path.trim().trim_start_matches(r"\\?\").to_string();
+    ("/select,".to_string(), clean)
+}
+
 fn reveal_in_explorer(file_path: &str) {
     #[cfg(windows)]
     {
-        let _ = Command::new("explorer.exe")
-            .arg(format!("/select,{file_path}"))
-            .spawn();
+        let (flag, target) = build_explorer_select_args(file_path);
+        // Pass `/select,` and target path as separate arguments so Windows Explorer handles
+        // paths containing spaces cleanly without breaking on `"/select,C:\My Dir\file.mp4"`.
+        let _ = Command::new("explorer.exe").arg(flag).arg(target).spawn();
     }
     #[cfg(not(windows))]
     {
@@ -2807,6 +2997,55 @@ fn reveal_in_explorer(file_path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fpv_core::pairing::{BatchPair, FolderScanResult, SkippedSummary, build_video_group};
+
+    fn make_test_app() -> FpvAudioMuxApp {
+        FpvAudioMuxApp {
+            config: AppConfig::default(),
+            persist_config: false,
+            engine: Arc::new(PipelineEngine::new()),
+            player: PreviewAudioPlayer::new(),
+            fc_modal: FcModalState::default(),
+            brand_icon: None,
+            mode: AppMode::Single,
+            single_videos: Vec::new(),
+            single_bbl: None,
+            single_log: None,
+            single_external_wav: None,
+            batch_folder: String::new(),
+            batch_scan: None,
+            batch_scan_id: 0,
+            batch_scanning: false,
+            batch_scan_rx: None,
+            batch_preview_idx: 0,
+            preview_req_id: 0,
+            preview_in_flight: false,
+            preview_rx: None,
+            preview_output: None,
+            preview_error: None,
+            preview_stale: false,
+            preview_source_both: PreviewSource::Bbl,
+            preview_full_mode: false,
+            preview_use_custom_start: false,
+            preview_custom_start_s: 0.0,
+            pro_drawer_open: true,
+            adv_drawer_open: false,
+            new_preset_name: String::new(),
+            manual_offset_ms: 0.0,
+            custom_output_dir: String::new(),
+            job_running: false,
+            job_cancel: Arc::new(AtomicBool::new(false)),
+            job_rx: None,
+            job_progress: 0.0,
+            job_stage: String::new(),
+            job_logs: Vec::new(),
+            job_logs_open: false,
+            job_results: Vec::new(),
+            job_errors: Vec::new(),
+            job_summary_banner: None,
+            toast: None,
+        }
+    }
 
     #[test]
     fn slider_value_and_hint_formatting_cover_all_9_tuning_keys() {
@@ -2823,10 +3062,249 @@ mod tests {
     }
 
     #[test]
-    fn case_insensitive_path_comparison_works() {
+    fn case_insensitive_path_comparison_and_explorer_args_work() {
         assert!(paths_equal_ci(
             Path::new(r"C:\Temp\Demo"),
             Path::new(r"c:\temp\demo")
         ));
+        let (flag, target) = build_explorer_select_args(r"\\?\H:\飞行 测试\out\DJI_001.mp4");
+        assert_eq!(flag, "/select,");
+        assert_eq!(target, r"H:\飞行 测试\out\DJI_001.mp4");
+    }
+
+    #[test]
+    fn drop_invalid_video_preserves_warning_toast_without_fake_loaded_message() {
+        let dir = std::env::temp_dir().join(format!("fpv_gui_drop_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_mov = dir.join("DJI_0013.MOV");
+        std::fs::write(&bad_mov, b"not_a_valid_mp4").unwrap();
+
+        let mut app = make_test_app();
+        let ctx = egui::Context::default();
+        app.ingest_dropped_paths(&[bad_mov], &ctx);
+
+        assert!(app.single_videos.is_empty());
+        let (col, msg) = app.toast.expect("warning toast must be shown");
+        assert_eq!(col, ACCENT_AMBER);
+        assert!(!msg.contains("已载入"), "fake success toast leaked: {msg}");
+        assert!(
+            msg.contains("DJI_0013.MOV") || msg.contains("探测"),
+            "msg={msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_batch_pair_keeps_preview_index_aligned() {
+        let make_vi = |name: &str| VideoInfo {
+            path: format!(r"H:\test\{name}"),
+            name: name.to_string(),
+            size: 1000,
+            duration_s: 30.0,
+            width: 3840,
+            height: 2880,
+            codec: "hevc".into(),
+            fps: 59.94,
+            has_djmd: true,
+            has_audio: false,
+            start_ts: 100.0,
+        };
+        let mut app = make_test_app();
+        app.batch_scan = Some(FolderScanResult {
+            folder: r"H:\test".into(),
+            pairs: vec![
+                BatchPair {
+                    video: build_video_group(vec![make_vi("seg1.MP4"), make_vi("seg2.MP4")]),
+                    bbl: None,
+                    log: None,
+                    bbl_confident: false,
+                    log_confident: false,
+                    checked: false,
+                    note: String::new(),
+                },
+                BatchPair {
+                    video: build_video_group(vec![make_vi("target_preview.MP4")]),
+                    bbl: None,
+                    log: None,
+                    bbl_confident: false,
+                    log_confident: false,
+                    checked: false,
+                    note: String::new(),
+                },
+            ],
+            all_videos: vec![],
+            all_bbls: vec![],
+            all_logs: vec![],
+            skipped: SkippedSummary {
+                videos: vec![],
+                bbls: vec![],
+                logs: vec![],
+            },
+        });
+        app.batch_preview_idx = 1; // pointing at target_preview.MP4
+        app.split_batch_pair(0);
+        assert_eq!(app.batch_preview_idx, 2);
+        assert_eq!(
+            app.batch_scan.as_ref().unwrap().pairs[app.batch_preview_idx]
+                .video
+                .name,
+            "target_preview.MP4"
+        );
+    }
+
+    #[test]
+    fn headless_egui_double_click_resets_tuning_slider_and_label() {
+        let ctx = egui::Context::default();
+        let mut val = 0.90f64;
+        let def_val = 0.62f64;
+        let mut slider_rect = Rect::NOTHING;
+        let mut label_rect = Rect::NOTHING;
+
+        let mut raw_slider_dbl_ever_fired = false;
+        let run_frame = |ctx: &egui::Context,
+                         input: egui::RawInput,
+                         val: &mut f64,
+                         s_rect: &mut Rect,
+                         l_rect: &mut Rect,
+                         raw_dbl: &mut bool| {
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let lbl = ui.add(egui::Label::new("高频去刺耳柔化").sense(Sense::click()));
+                    *l_rect = lbl.rect;
+                    let s_resp = ui.add(
+                        egui::Slider::new(val, 0.0..=1.0)
+                            .step_by(0.02)
+                            .show_value(false),
+                    );
+                    *s_rect = s_resp.rect;
+                    if s_resp.double_clicked() {
+                        *raw_dbl = true;
+                    }
+                    let s_dbl = s_resp.interact(Sense::click()).double_clicked();
+                    if lbl.double_clicked() || s_dbl {
+                        *val = def_val;
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        let click_at = |t: f64, pos: Pos2, pressed: bool| -> egui::RawInput {
+            egui::RawInput {
+                time: Some(t),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            }
+        };
+
+        // Frame 0: layout to discover slider & label rects
+        run_frame(
+            &ctx,
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        assert!(slider_rect.width() > 20.0 && label_rect.width() > 10.0);
+
+        // 1) Simulate double-click on SLIDER at x = 85% of track -> must reset to def_val (0.62)!
+        let spos = Pos2::new(
+            slider_rect.left() + slider_rect.width() * 0.85,
+            slider_rect.center().y,
+        );
+        run_frame(
+            &ctx,
+            click_at(0.10, spos, true),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        run_frame(
+            &ctx,
+            click_at(0.12, spos, false),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        run_frame(
+            &ctx,
+            click_at(0.18, spos, true),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        run_frame(
+            &ctx,
+            click_at(0.20, spos, false),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        assert!(
+            !raw_slider_dbl_ever_fired,
+            "raw Slider::double_clicked() without Sense::click() does not fire in egui"
+        );
+        assert!(
+            (val - def_val).abs() < 1e-6,
+            "double-clicking slider failed to reset value: got {val}, expected {def_val}"
+        );
+
+        // 2) Mutate value again and simulate double-click on LABEL -> must reset to def_val (0.62)!
+        val = 0.24;
+        let lpos = label_rect.center();
+        run_frame(
+            &ctx,
+            click_at(1.10, lpos, true),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        run_frame(
+            &ctx,
+            click_at(1.12, lpos, false),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        run_frame(
+            &ctx,
+            click_at(1.18, lpos, true),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        run_frame(
+            &ctx,
+            click_at(1.20, lpos, false),
+            &mut val,
+            &mut slider_rect,
+            &mut label_rect,
+            &mut raw_slider_dbl_ever_fired,
+        );
+        assert!(
+            (val - def_val).abs() < 1e-6,
+            "double-clicking label failed to reset value: got {val}, expected {def_val}"
+        );
     }
 }

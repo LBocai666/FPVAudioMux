@@ -838,4 +838,202 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn concurrent_erase_and_status_polls_serialize_com_access_without_double_erase() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+
+        struct ExclusiveMockPort {
+            state: Arc<Mutex<MockFcState>>,
+            erase_started: Arc<AtomicBool>,
+            rx_buf: VecDeque<u8>,
+            in_use: Arc<AtomicBool>,
+        }
+        impl Drop for ExclusiveMockPort {
+            fn drop(&mut self) {
+                self.in_use.store(false, Ordering::Release);
+            }
+        }
+        impl SerialPort for ExclusiveMockPort {
+            fn purge(&mut self) {
+                self.rx_buf.clear();
+            }
+            fn write(&mut self, data: &[u8]) -> Result<usize> {
+                // Slow down probe slightly to maximize thread overlap if serialization were broken
+                std::thread::sleep(Duration::from_millis(2));
+                if data.len() < 6 || &data[0..3] != b"$M<" {
+                    return Err(FcError::Msp("invalid request frame".into()));
+                }
+                let len = data[3] as usize;
+                let cmd = data[4];
+                let payload = data[5..5 + len].to_vec();
+                let mut st = self.state.lock().unwrap();
+                st.sent_cmds.push((cmd, payload));
+                let reply = match cmd {
+                    2 => make_reply(2, st.variant.as_bytes(), false),
+                    1 => make_reply(1, &[0, 1, 47], false),
+                    3 => make_reply(3, &[4, 5, 2], false),
+                    4 => make_reply(4, b"BFP4", false),
+                    10 => make_reply(10, b"PAVO20", false),
+                    119 => make_reply(119, &st.box_ids, false),
+                    101 => make_reply(101, &make_status_payload(0), false),
+                    72 => {
+                        self.erase_started.store(true, Ordering::Release);
+                        make_reply(72, &[], false)
+                    }
+                    70 => {
+                        if self.erase_started.load(Ordering::Acquire)
+                            && let Some(step) = st.erase_script.pop_front()
+                        {
+                            match step {
+                                Ok((rdy, used)) => make_reply(
+                                    70,
+                                    &make_flash_payload(rdy, true, st.flash_total, used),
+                                    false,
+                                ),
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            make_reply(
+                                70,
+                                &make_flash_payload(
+                                    st.flash_ready,
+                                    st.flash_supported,
+                                    st.flash_total,
+                                    st.flash_used,
+                                ),
+                                false,
+                            )
+                        }
+                    }
+                    other => make_reply(other, &[], true),
+                };
+                self.rx_buf.extend(reply);
+                Ok(data.len())
+            }
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                let mut n = 0;
+                while n < buf.len() {
+                    if let Some(b) = self.rx_buf.pop_front() {
+                        buf[n] = b;
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(n)
+            }
+        }
+
+        struct ExclusiveMockBackend {
+            ports: Vec<UsbSerialPortInfo>,
+            fc_state: Arc<Mutex<MockFcState>>,
+            erase_started: Arc<AtomicBool>,
+            in_use: Arc<AtomicBool>,
+            overlap_detected: Arc<AtomicBool>,
+        }
+        impl SerialBackend for ExclusiveMockBackend {
+            fn list_usb_ports(&self) -> Vec<UsbSerialPortInfo> {
+                self.ports.clone()
+            }
+            fn open_port(
+                &self,
+                port: &str,
+                _baudrate: u32,
+                _timeout_ms: u32,
+            ) -> Result<Box<dyn SerialPort>> {
+                if !self.ports.iter().any(|p| p.port == port) {
+                    return Err(FcError::Io(format!("not found {port}")));
+                }
+                if self.in_use.swap(true, Ordering::AcqRel) {
+                    self.overlap_detected.store(true, Ordering::Release);
+                    return Err(FcError::SerialBusy(format!("concurrent open on {port}")));
+                }
+                Ok(Box::new(ExclusiveMockPort {
+                    state: Arc::clone(&self.fc_state),
+                    erase_started: Arc::clone(&self.erase_started),
+                    rx_buf: VecDeque::new(),
+                    in_use: Arc::clone(&self.in_use),
+                }))
+            }
+        }
+
+        let fc_st = Arc::new(Mutex::new(MockFcState {
+            erase_script: vec![Ok((false, 2_000_000)), Ok((true, 0))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let ser = Arc::new(ExclusiveMockBackend {
+            ports: vec![UsbSerialPortInfo {
+                port: "COM8".into(),
+                vid_pid: "VID_0483&PID_5740".into(),
+                desc: "STM32 VCP".into(),
+                priority: 100,
+            }],
+            fc_state: Arc::clone(&fc_st),
+            erase_started: Arc::new(AtomicBool::new(false)),
+            in_use: Arc::new(AtomicBool::new(false)),
+            overlap_detected: Arc::clone(&overlap),
+        });
+
+        let mgr = FcBlackboxManager::with_backends(
+            ser,
+            Arc::new(MockMscBackend::empty()),
+            fast_timings(),
+        );
+
+        // Race 2 concurrent `start_erase_flash` + 1 concurrent `get_status` behind a barrier
+        let barrier = Arc::new(Barrier::new(3));
+        let m1 = mgr.clone();
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            m1.start_erase_flash(true, "COM8")
+        });
+        let m2 = mgr.clone();
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            m2.start_erase_flash(true, "COM8")
+        });
+        let m3 = mgr.clone();
+        let b3 = Arc::clone(&barrier);
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            m3.get_status(false)
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let _st = t3.join().unwrap();
+
+        let ok_cnt = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let conflict_cnt = usize::from(matches!(r1, Err(FcError::BusyConflict(_))))
+            + usize::from(matches!(r2, Err(FcError::BusyConflict(_))));
+        assert_eq!(ok_cnt, 1, "r1={r1:?} r2={r2:?}");
+        assert_eq!(conflict_cnt, 1, "r1={r1:?} r2={r2:?}");
+        assert!(
+            !overlap.load(Ordering::Acquire),
+            "COM port opened concurrently!"
+        );
+
+        // Wait for erase completion and verify MSP_DATAFLASH_ERASE (72) was sent EXACTLY once
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while matches!(mgr.get_status(false), FcStatus::Erasing { .. }) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(mgr.get_status(false), FcStatus::EraseDone { .. }));
+        let erase_cmd_cnt = fc_st
+            .lock()
+            .unwrap()
+            .sent_cmds
+            .iter()
+            .filter(|(c, _)| *c == MspCommand::DataflashErase.code())
+            .count();
+        assert_eq!(erase_cmd_cnt, 1);
+    }
 }
