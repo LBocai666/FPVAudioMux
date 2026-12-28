@@ -27,11 +27,17 @@ enum Commands {
     AlignBbl { bbl: PathBuf, mp4s: Vec<PathBuf> },
     /// Align EdgeTX .log against 1 or more DJI O4 MP4 segments
     AlignLog { log: PathBuf, mp4s: Vec<PathBuf> },
+    /// Scan a footage folder, auto-group DJI 4GB splits, and pair with logs
+    PairFolder { folder: PathBuf },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::PairFolder { folder } => {
+            let res = fpv_core::pairing::scan_folder_and_pair(&folder)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
         Commands::AlignBbl { bbl, mp4s } => {
             let res = fpv_core::align::align_bbl_to_o4(&mp4s, &bbl, None, |m| eprintln!("{m}"))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
