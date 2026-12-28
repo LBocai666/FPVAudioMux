@@ -1,3 +1,70 @@
-fn main() {
-    println!("fpv-cli skeleton");
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "fpv-cli", about = "FPV Audio Mux Rust verification CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Parse a Betaflight .bbl file and dump summary / optional gyro binary
+    ParseBbl {
+        path: PathBuf,
+        #[arg(long)]
+        dump_gyro_f64: Option<PathBuf>,
+        #[arg(long)]
+        dump_motor_f64: Option<PathBuf>,
+    },
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::ParseBbl {
+            path,
+            dump_gyro_f64,
+            dump_motor_f64,
+        } => {
+            let t0 = std::time::Instant::now();
+            let bbl = fpv_core::bbl_parser::parse_bbl(&path)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(out) = dump_gyro_f64 {
+                let mut bytes = Vec::with_capacity(bbl.gyro_dps.len() * 24);
+                for row in &bbl.gyro_dps {
+                    for &v in row {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                std::fs::write(out, bytes)?;
+            }
+            if let Some(out) = dump_motor_f64 {
+                let mut bytes = Vec::with_capacity(bbl.motor_norm.len() * 32);
+                for row in &bbl.motor_norm {
+                    for &v in row {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                std::fs::write(out, bytes)?;
+            }
+            let summary = serde_json::json!({
+                "frame_count": bbl.frame_count,
+                "duration_s": bbl.duration_s,
+                "sample_rate_hz": bbl.sample_rate_hz,
+                "has_motor_data": bbl.has_motor_data,
+                "has_gyro_data": bbl.has_gyro_data,
+                "has_valid_rpm": bbl.has_valid_rpm,
+                "dropped_frames": bbl.dropped_frames,
+                "resync_count": bbl.resync_count,
+                "truncated_tail": bbl.truncated_tail,
+                "gap_intervals": bbl.gap_intervals,
+                "parse_ms": (elapsed_ms * 100.0).round() / 100.0,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+    }
+    Ok(())
 }
