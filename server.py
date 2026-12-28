@@ -49,6 +49,10 @@ from audio_synth import (
     synthesize_from_flylog,
 )
 from bbl_parser import parse_bbl
+import fc_blackbox as _fc_mod
+from fc_blackbox import BusyConflictError, SerialBusyError, read_bbl_quick_meta
+
+fc_manager = _fc_mod.fc_manager
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -84,7 +88,7 @@ class BadRequestError(Exception):
 
 def _fmt_exc(e: Exception) -> str:
     msg = str(e).strip()
-    if isinstance(e, (RuntimeError, BadRequestError)) and msg:
+    if isinstance(e, (RuntimeError, BadRequestError, ValueError)) and msg:
         return msg
     if msg:
         return f"{type(e).__name__}: {msg}"
@@ -212,80 +216,7 @@ def _parse_flylog_filename_ts(name: str) -> Optional[float]:
 
 def _read_bbl_quick_meta(bbl_path: str) -> Dict:
     """Fast scan of BBL header datetime (UTC -> local) and approximate duration via I-frames."""
-    size = os.path.getsize(bbl_path)
-    meta = {
-        "path": bbl_path,
-        "name": os.path.basename(bbl_path),
-        "size": size,
-        "valid": size >= 20480,
-        "start_ts": None,
-        "duration_s": None,
-        "reason": "" if size >= 20480 else "空日志(<20KB，未开启录制开关)",
-    }
-    if os.path.basename(bbl_path).lower() == "btfl_all.bbl":
-        meta["valid"] = False
-        meta["reason"] = "跳过合并虚拟视图 btfl_all.bbl"
-        return meta
-
-    try:
-        with open(bbl_path, "rb") as f:
-            head = f.read(16384)
-            pos = 0
-            while pos < len(head) and head[pos : pos + 2] == b"H ":
-                nl = head.find(b"\n", pos)
-                if nl == -1:
-                    break
-                line = head[pos + 2 : nl].decode("ascii", errors="replace")
-                if line.startswith("Log start datetime:"):
-                    dt_str = line.split(":", 1)[1].strip()
-                    try:
-                        dt_utc = datetime.datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                        meta["start_ts"] = dt_utc.astimezone().timestamp()
-                    except Exception:
-                        pass
-                pos = nl + 1
-
-            if meta["valid"]:
-                def read_uvb(buf, idx):
-                    v = 0
-                    sh = 0
-                    while idx < len(buf):
-                        b = buf[idx]
-                        idx += 1
-                        v |= (b & 0x7F) << sh
-                        if not (b & 0x80):
-                            break
-                        sh += 7
-                    return v, idx
-
-                first_i = head.find(b"I", pos)
-                t_first = None
-                li_first = None
-                if first_i != -1:
-                    li_first, p2 = read_uvb(head, first_i + 1)
-                    t_first, _ = read_uvb(head, p2)
-
-                f.seek(max(pos, size - 8192))
-                tail = f.read()
-                if t_first is not None:
-                    best_t = None
-                    for j in range(len(tail) - 10, -1, -1):
-                        if tail[j] == ord("I"):
-                            li2, k2 = read_uvb(tail, j + 1)
-                            t2, _ = read_uvb(tail, k2)
-                            if li2 > li_first + 64 and t2 > t_first + 100000:
-                                ratio = (t2 - t_first) / float(li2 - li_first)
-                                if 80.0 <= ratio <= 600.0:
-                                    best_t = (t2 - t_first) / 1e6
-                                    break
-                    if best_t is not None and 0.5 <= best_t <= 3600.0:
-                        meta["duration_s"] = round(best_t, 2)
-    except Exception:
-        pass
-
-    if meta["start_ts"] is None:
-        meta["start_ts"] = os.path.getmtime(bbl_path)
-    return meta
+    return read_bbl_quick_meta(bbl_path)
 
 
 def _read_flylog_quick_meta(log_path: str) -> Dict:
@@ -1521,6 +1452,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(snap)
             return
 
+        if parsed.path == "/api/fc/status":
+            qs = parse_qs(parsed.query)
+            ack = (qs.get("ack") or [""])[0].strip() in ("1", "true", "yes")
+            try:
+                status = fc_manager.get_status(ack_erase=ack)
+                self._send_json(status)
+            except Exception as e:
+                self._send_json({"error": _fmt_exc(e)}, 500)
+            return
+
         self._send_json({"error": "Not Found"}, 404)
 
     def do_POST(self):
@@ -1711,9 +1652,52 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            if parsed.path == "/api/fc/enter-msc":
+                ep = body.get("expected_port")
+                if ep is not None and (not isinstance(ep, str) or not ep.strip()):
+                    raise BadRequestError("expected_port 必须是非空字符串")
+                res = fc_manager.enter_msc(expected_port=ep.strip() if ep else None)
+                self._send_json(res)
+                return
+
+            if parsed.path == "/api/fc/export-bbl":
+                drive = body.get("drive")
+                files = body.get("files")
+                dest_dir = body.get("dest_dir")
+                if not isinstance(drive, str) or not drive.strip():
+                    raise BadRequestError("缺少有效的飞控 U 盘路径 drive")
+                if not isinstance(files, list) or not files or not all(isinstance(x, str) and x.strip() for x in files):
+                    raise BadRequestError("files 必须是非空日志文件名列表")
+                if not isinstance(dest_dir, str) or not dest_dir.strip():
+                    raise BadRequestError("缺少有效的导出目标目录 dest_dir")
+                res = fc_manager.export_selected(drive.strip(), files, dest_dir.strip())
+                self._send_json(res)
+                return
+
+            if parsed.path == "/api/fc/eject-msc":
+                drive = body.get("drive")
+                if not isinstance(drive, str) or not drive.strip():
+                    raise BadRequestError("缺少有效的飞控 U 盘路径 drive")
+                res = fc_manager.eject_msc(drive.strip())
+                self._send_json(res)
+                return
+
+            if parsed.path == "/api/fc/erase-flash":
+                confirm = body.get("confirm")
+                ep = body.get("expected_port")
+                if confirm is not True:
+                    raise BadRequestError("请先明确确认擦除操作 (confirm: true)")
+                if not isinstance(ep, str) or not ep.strip():
+                    raise BadRequestError("缺少目标飞控串口号 expected_port")
+                res = fc_manager.start_erase_flash(confirm=True, expected_port=ep.strip())
+                self._send_json(res)
+                return
+
             self._send_json({"error": "Unknown API"}, 404)
-        except BadRequestError as e:
+        except (BadRequestError, ValueError) as e:
             self._send_json({"error": _fmt_exc(e)}, 400)
+        except (BusyConflictError, SerialBusyError) as e:
+            self._send_json({"error": _fmt_exc(e)}, 409)
         except Exception as e:
             self._send_json({"error": _fmt_exc(e), "trace": traceback.format_exc()}, 500)
 
