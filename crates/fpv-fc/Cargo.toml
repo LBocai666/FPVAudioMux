@@ -1,0 +1,15 @@
+[package]
+name = "fpv-fc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+fpv-core = { path = "../fpv-core" }
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

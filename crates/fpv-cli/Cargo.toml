@@ -1,0 +1,10 @@
+[package]
+name = "fpv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+fpv-core = { path = "../fpv-core" }
+serde_json.workspace = true
