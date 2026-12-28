@@ -9,3 +9,11 @@ name = "FPVAudioMux"
 path = "src/main.rs"
 
 [dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+fpv-core = { path = "../fpv-core" }
+fpv-fc = { path = "../fpv-fc" }
+rfd = { version = "0.18", default-features = false }
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
