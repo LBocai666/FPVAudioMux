@@ -1427,18 +1427,20 @@ class FCBlackboxManager:
 
         opener = self._open_serial_fn or _default_open_serial
         false_ready_since: Optional[float] = None
-        consec_err = 0
+        busy_err = 0
+        last_transient_err = ""
         poll_count = 0
 
         while True:
             elapsed = time.monotonic() - start_mono
             if elapsed > self._erase_max_duration_s:
+                err_tail = f"（最后串口状态: {last_transient_err}）" if last_transient_err else ""
                 with self._lock:
                     self._erase_state.update(
                         {
                             "status": "error",
                             "elapsed_s": round(elapsed, 1),
-                            "error": f"擦除超时（超过 {int(self._erase_max_duration_s)} 秒未归零），请重新连接飞控核对闪存状态",
+                            "error": f"擦除超时（超过 {int(self._erase_max_duration_s)} 秒未归零）{err_tail}，请重新连接飞控核对闪存状态",
                             "message": "擦除超时",
                         }
                     )
@@ -1449,18 +1451,19 @@ class FCBlackboxManager:
                 with opener(port, 115200, 300) as ser:
                     raw = msp_request(ser, MSP_DATAFLASH_SUMMARY, read_timeout_s=0.45)
                 summary = parse_dataflash_summary(raw)
-                consec_err = 0
-            except Exception as e:
-                consec_err += 1
-                if consec_err >= 8:
+                busy_err = 0
+                last_transient_err = ""
+            except SerialBusyError as e:
+                busy_err += 1
+                if busy_err >= 6:
                     with self._lock:
                         self._erase_state.update(
                             {
                                 "status": "error",
                                 "elapsed_s": round(elapsed, 1),
                                 "poll_count": poll_count,
-                                "error": f"擦除轮询期间飞控连接连续中断: {e}",
-                                "message": "串口通信中断",
+                                "error": f"擦除轮询期间串口被其他程序占用: {e}",
+                                "message": "串口被占用",
                             }
                         )
                     return
@@ -1469,7 +1472,21 @@ class FCBlackboxManager:
                         {
                             "elapsed_s": round(elapsed, 1),
                             "poll_count": poll_count,
-                            "message": f"正在等待闪存芯片响应 ({round(elapsed, 1)}s)...",
+                            "message": f"串口正忙，正在等待重新探测 ({round(elapsed, 1)}s)...",
+                        }
+                    )
+                time.sleep(self._erase_poll_interval_s)
+                continue
+            except (OSError, MSPError) as e:
+                false_ready_since = None
+                busy_err = 0
+                last_transient_err = str(e)
+                with self._lock:
+                    self._erase_state.update(
+                        {
+                            "elapsed_s": round(elapsed, 1),
+                            "poll_count": poll_count,
+                            "message": f"闪存芯片全片擦除中（擦除期间串口暂时无响应属正常现象，已耗时 {round(elapsed, 1)}s，请勿拔掉 USB）...",
                         }
                     )
                 time.sleep(self._erase_poll_interval_s)

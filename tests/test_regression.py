@@ -945,7 +945,10 @@ class TestFCBlackbox(unittest.TestCase):
                             poll_times.append(time.monotonic() - start_ref["t"])
                         j = min(idx["i"], len(summary_sequence) - 1)
                         idx["i"] += 1
-                        flags, used = summary_sequence[j]
+                        entry = summary_sequence[j]
+                        if isinstance(entry, BaseException):
+                            raise entry
+                        flags, used = entry
                         return _msp_reply(cmd, struct.pack("<BIII", flags, 128, 16 * 1024 * 1024, used))
                     return _msp_reply(cmd, b"")
                 return _MockFCSerial(_h)
@@ -983,6 +986,27 @@ class TestFCBlackbox(unittest.TestCase):
         st_to, _ = run_erase_scenario([(0x03, 4096), (0x02, 4096)], max_dur=0.12)
         self.assertEqual(st_to["state"], "erase_error")
         self.assertIn("超时", st_to["erase"]["error"])
+
+        # 2d) Transient WinError 121 during full-chip erase: 12 consecutive write timeouts then recovery -> erase_done
+        winerr = OSError("WriteFile 失败 (WinError 121)")
+        st_win121_ok, _ = run_erase_scenario(
+            [(0x03, 4096)] + [winerr] * 12 + [(0x03, 0)],
+            initial_delay=0.02,
+            poll_int=0.01,
+            max_dur=1.5,
+        )
+        self.assertEqual(st_win121_ok["state"], "erase_done")
+        self.assertEqual(st_win121_ok["erase"]["current_used_bytes"], 0)
+
+        # 2e) Persistent disconnect beyond max_dur -> cleanly exits into erase_error with timeout message
+        st_winerr_to, _ = run_erase_scenario(
+            [(0x03, 4096), winerr],
+            initial_delay=0.02,
+            poll_int=0.015,
+            max_dur=0.15,
+        )
+        self.assertEqual(st_winerr_to["state"], "erase_error")
+        self.assertIn("超时", st_winerr_to["erase"]["error"])
 
     def test_fc_http_endpoints_end_to_end_mock(self):
         with tempfile.TemporaryDirectory() as td:
