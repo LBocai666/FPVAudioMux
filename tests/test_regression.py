@@ -14,7 +14,10 @@ Covers:
     preview cache hit, Range 206 / malformed Range 416, and EdgeTX 6-char fpvmux.lua
 """
 
+import ctypes
+import datetime
 import glob
+import hashlib
 import itertools
 import json
 import math
@@ -23,6 +26,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -38,6 +42,7 @@ if ROOT_DIR not in sys.path:
 import align_and_mux as am
 import audio_synth as synth
 import bbl_parser as bp
+import fc_blackbox as fc
 import server as srv
 
 REAL_TEST_DIR = r"I:\飞行声音测试"
@@ -586,6 +591,7 @@ class TestMP4AndServer(unittest.TestCase):
             orig_worker_fn = srv._run_pipeline_worker
             entered = threading.Event()
             release = threading.Event()
+            worker_done = threading.Event()
 
             def slow_preview(_body):
                 entered.set()
@@ -599,6 +605,7 @@ class TestMP4AndServer(unittest.TestCase):
                 finally:
                     srv._RENDER_STATE["owner"] = ""
                     srv.RENDER_LOCK.release()
+                    worker_done.set()
 
             srv._generate_preview_audio = slow_preview
             srv._run_pipeline_worker = slow_worker
@@ -630,6 +637,8 @@ class TestMP4AndServer(unittest.TestCase):
                 t2.join(timeout=5.0)
                 codes = sorted(s for _, s in statuses)
                 self.assertEqual(codes, [200, 409], f"Expected strict atomic exclusion [200, 409], got {statuses}")
+                if ("job", 200) in statuses:
+                    self.assertTrue(worker_done.wait(timeout=2.0))
                 self.assertFalse(srv.RENDER_LOCK.locked())
             finally:
                 srv._generate_preview_audio = orig_preview_fn
@@ -637,6 +646,493 @@ class TestMP4AndServer(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class _MockFCSerial:
+    """In-memory mock serial port speaking MSP v1; never touches real COM hardware."""
+
+    def __init__(self, handler_fn):
+        self._handler_fn = handler_fn
+        self._rx = bytearray()
+        self.sent_cmds = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def purge(self):
+        self._rx.clear()
+
+    def close(self):
+        pass
+
+    def write(self, data: bytes) -> int:
+        self.sent_cmds.append(data[4] if len(data) >= 5 else -1)
+        resp = self._handler_fn(data)
+        if resp:
+            self._rx.extend(resp)
+        return len(data)
+
+    def read(self, size: int = 256) -> bytes:
+        if not self._rx:
+            return b""
+        n = min(size, len(self._rx))
+        out = bytes(self._rx[:n])
+        del self._rx[:n]
+        return out
+
+
+def _msp_reply(cmd: int, payload: bytes = b"", err: bool = False) -> bytes:
+    hdr = b"$M!" if err else b"$M>"
+    chk = len(payload) ^ cmd
+    for b in payload:
+        chk ^= b
+    return hdr + bytes([len(payload), cmd]) + payload + bytes([chk & 0xFF])
+
+
+def _make_mock_bbl_bytes(size_bytes: int = 28000, utc_iso: str = "2026-12-28T03:30:05.000Z") -> bytes:
+    hdr = (
+        "H Product:Blackbox flight data recorder by Nicholas Sherlock\n"
+        "H Data version:2\n"
+        "H Firmware type:Betaflight\n"
+        f"H Log start datetime:{utc_iso}\n"
+    ).encode("ascii")
+    if size_bytes <= len(hdr):
+        return hdr
+    return hdr + (b"\x55" * (size_bytes - len(hdr)))
+
+
+class TestFCBlackbox(unittest.TestCase):
+    def test_msp_protocol_and_win32_structs(self):
+        self.assertEqual(ctypes.sizeof(fc.DCB), 28)
+        self.assertEqual(ctypes.sizeof(fc.COMMTIMEOUTS), 20)
+        self.assertEqual(fc.DCB.fBitFields.offset, 8)
+        self.assertEqual(fc.DCB.ByteSize.offset, 18)
+        self.assertEqual(fc.DCB.StopBits.offset, 20)
+        self.assertEqual(fc.DCB.wReserved1.offset, 26)
+        self.assertEqual(fc.build_dcb_bitfields(True, 1, 1), 0x1011)
+        self.assertEqual(fc.build_dcb_bitfields(False, 0, 0), 0x0000)
+
+        req = fc.pack_msp_v1(fc.MSP_FC_VARIANT)
+        self.assertEqual(req, b"$M<\x00\x02\x02")
+        rep = b"\x00\xffnoise" + _msp_reply(fc.MSP_FC_VARIANT, b"BTFL")
+        cmd, payload, ok = fc.parse_msp_v1(rep, expected_cmd=fc.MSP_FC_VARIANT)
+        self.assertTrue(ok)
+        self.assertEqual(cmd, fc.MSP_FC_VARIANT)
+        self.assertEqual(payload, b"BTFL")
+
+        # Bad checksum, $M! error frame, truncated frame
+        bad_chk = rep[:-1] + bytes([(rep[-1] ^ 0xFF)])
+        with self.assertRaises(fc.MSPError):
+            fc.parse_msp_v1(bad_chk)
+        with self.assertRaises(fc.MSPError):
+            fc.parse_msp_v1(_msp_reply(fc.MSP_DATAFLASH_ERASE, err=True))
+        with self.assertRaises(fc.MSPError):
+            fc.parse_msp_v1(_msp_reply(fc.MSP_FC_VARIANT, b"BTFL")[:-2])
+
+        # Command whitelist & strict reboot/erase payload guards
+        with self.assertRaises(fc.MSPError):
+            fc.pack_msp_v1(200)  # non-whitelisted MSP command
+        with self.assertRaises(fc.MSPError):
+            fc.pack_msp_v1(fc.MSP_REBOOT, b"\x01")
+        with self.assertRaises(fc.MSPError):
+            fc.pack_msp_v1(fc.MSP_DATAFLASH_ERASE, b"\x01")
+
+    def test_fc_detection_dynamic_boxarm_and_busy(self):
+        # 1) Non-BTFL device must return None after querying ONLY MSP_FC_VARIANT
+        inav_ser = _MockFCSerial(lambda req: _msp_reply(req[4], b"INAV"))
+        res_non_bf = fc.probe_fc_on_port("COM99", open_serial_fn=lambda *a: inav_ser)
+        self.assertIsNone(res_non_bf)
+        self.assertEqual(inav_ser.sent_cmds, [fc.MSP_FC_VARIANT])
+
+        # 2) Dynamic BOXARM at bit index 3 (bit 0 = 0!) must be detected as armed=True
+        box_ids = bytes([1, 2, 13, 0, 19])  # BOXARM (id=0) is at bit 3
+        armed_status = struct.pack("<HHHII", 250, 0, 0x07, (1 << 3), 0)
+        board_info = b"B473" + struct.pack("<HBB", 0, 2, 0) + bytes([13]) + b"BETAFPVG473V3"
+
+        def make_btfl_handler(armed: bool, used_bytes: int = 204800):
+            def _h(req: bytes) -> bytes:
+                cmd = req[4]
+                if cmd == fc.MSP_FC_VARIANT:
+                    return _msp_reply(cmd, b"BTFL")
+                if cmd == fc.MSP_API_VERSION:
+                    return _msp_reply(cmd, bytes([0, 1, 47]))
+                if cmd == fc.MSP_FC_VERSION:
+                    return _msp_reply(cmd, bytes([20, 12, 2]))
+                if cmd == fc.MSP_BOARD_INFO:
+                    return _msp_reply(cmd, board_info)
+                if cmd == fc.MSP_NAME:
+                    return _msp_reply(cmd, b"Pavo20Pro2")
+                if cmd == fc.MSP_BOXIDS:
+                    return _msp_reply(cmd, box_ids)
+                if cmd == fc.MSP_STATUS:
+                    st = armed_status if armed else struct.pack("<HHHII", 250, 0, 0x07, 0, 0)
+                    return _msp_reply(cmd, st)
+                if cmd == fc.MSP_DATAFLASH_SUMMARY:
+                    return _msp_reply(cmd, struct.pack("<BIII", 0x03, 128, 16 * 1024 * 1024, used_bytes))
+                return _msp_reply(cmd, b"")
+            return _h
+
+        mgr_armed = fc.FCBlackboxManager(
+            list_ports_fn=lambda: [{"port": "COM91", "priority": 100, "desc": "STM32 VCP"}],
+            open_serial_fn=lambda *a: _MockFCSerial(make_btfl_handler(armed=True)),
+            list_drives_fn=lambda: [],
+        )
+        st_armed = mgr_armed.get_status()
+        self.assertEqual(st_armed["state"], "fc_connected")
+        self.assertTrue(st_armed["fc"]["armed"])
+        with self.assertRaises(RuntimeError):
+            mgr_armed.enter_msc("COM91")
+        with self.assertRaises(RuntimeError):
+            mgr_armed.start_erase_flash(confirm=True, expected_port="COM91")
+
+        # 3) Busy port (occupied by BF Configurator)
+        def open_busy(*_args):
+            raise fc.SerialBusyError("串口 COM91 已被占用")
+
+        mgr_busy = fc.FCBlackboxManager(
+            list_ports_fn=lambda: [{"port": "COM91", "priority": 100, "desc": "STM32 VCP"}],
+            open_serial_fn=open_busy,
+            list_drives_fn=lambda: [],
+        )
+        st_busy = mgr_busy.get_status()
+        self.assertEqual(st_busy["state"], "busy")
+        self.assertIn("被占用", st_busy["message"])
+
+    def test_msc_filtering_and_overwrite_safe_sha256_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            msc_dir = os.path.join(td, "mock_msc")
+            dest_dir = os.path.join(td, "footage")
+            os.makedirs(msc_dir)
+            os.makedirs(dest_dir)
+
+            utc_iso = "2026-12-28T03:30:05.000Z"
+            valid_bytes = _make_mock_bbl_bytes(26000, utc_iso=utc_iso)
+            src_valid = os.path.join(msc_dir, "btfl_001.bbl")
+            with open(src_valid, "wb") as f:
+                f.write(valid_bytes)
+            with open(os.path.join(msc_dir, "btfl_all.bbl"), "wb") as f:
+                f.write(_make_mock_bbl_bytes(26000))
+            with open(os.path.join(msc_dir, "btfl_002.bbl"), "wb") as f:
+                f.write(_make_mock_bbl_bytes(6000))  # < 20KB empty shell
+            with open(os.path.join(msc_dir, "fake.bbl"), "wb") as f:
+                f.write(b"RANDOM_NON_BLACKBOX_DATA" * 1200)  # >= 20KB but bad header
+
+            msc_info = fc.scan_msc_drive(msc_dir, volume_label="BETAFLIGHT", total_bytes=16 * 1024 * 1024)
+            self.assertIsNotNone(msc_info)
+            self.assertEqual([x["name"] for x in msc_info["files"]], ["btfl_001.bbl"])
+            self.assertEqual(len(msc_info["skipped"]), 3)
+
+            # 1) First export -> keep original filename + exact SHA-256
+            r1 = fc.export_bbl_files(msc_dir, ["btfl_001.bbl"], dest_dir, msc_info=msc_info)
+            self.assertEqual(r1["copied_count"], 1)
+            self.assertEqual(r1["files"][0]["action"], "copied")
+            out1 = os.path.join(dest_dir, "btfl_001.bbl")
+            self.assertTrue(os.path.isfile(out1))
+            expected_sha = hashlib.sha256(valid_bytes).hexdigest()
+            self.assertEqual(r1["files"][0]["sha256"], expected_sha)
+
+            # 2) Second export of identical file -> skipped_duplicate
+            r2 = fc.export_bbl_files(msc_dir, ["btfl_001.bbl"], dest_dir, msc_info=msc_info)
+            self.assertEqual(r2["skipped_count"], 1)
+            self.assertEqual(r2["files"][0]["action"], "skipped_duplicate")
+
+            # 3) Existing btfl_001.bbl with different content -> preserve old, rename new with local header timestamp
+            old_different_bytes = b"H Product:Blackbox OLD RECORD\n" + b"X" * 25000
+            with open(out1, "wb") as f:
+                f.write(old_different_bytes)
+            r3 = fc.export_bbl_files(msc_dir, ["btfl_001.bbl"], dest_dir, msc_info=msc_info)
+            self.assertEqual(r3["renamed_count"], 1)
+            self.assertEqual(r3["files"][0]["action"], "renamed_copied")
+            local_tag = datetime.datetime.fromisoformat(utc_iso.replace("Z", "+00:00")).astimezone().strftime("%Y%m%d_%H%M%S")
+            expected_renamed = f"btfl_001_{local_tag}.bbl"
+            self.assertEqual(r3["files"][0]["dest_name"], expected_renamed)
+            with open(out1, "rb") as f:
+                self.assertEqual(f.read(), old_different_bytes)
+            with open(os.path.join(dest_dir, expected_renamed), "rb") as f:
+                self.assertEqual(f.read(), valid_bytes)
+
+            # 4) Reject path traversal & exporting back into MSC drive
+            for bad_name in ("../evil.bbl", "..\\evil.bbl", "sub/btfl_001.bbl"):
+                with self.assertRaises(ValueError):
+                    fc.export_bbl_files(msc_dir, [bad_name], dest_dir, msc_info=msc_info)
+            with self.assertRaises(ValueError):
+                fc.export_bbl_files(msc_dir, ["btfl_001.bbl"], msc_dir, msc_info=msc_info)
+
+    def test_eject_retry_and_erase_polling_state_machine(self):
+        # 1) Real _win32_eject_volume retry logic via pure in-memory _FakeK32 (zero hardware touch)
+        class _FakeK32:
+            def __init__(self, fail_lock_times: int):
+                self.fail_lock_times = fail_lock_times
+                self.lock_calls = 0
+                self.ioctls = []
+                self.closed_handles = []
+
+            def CreateFileW(self, *_args):
+                return 1234
+
+            def DeviceIoControl(self, _h, code, *_args):
+                self.ioctls.append(code)
+                if code == fc._FSCTL_LOCK_VOLUME:
+                    self.lock_calls += 1
+                    return 0 if self.lock_calls <= self.fail_lock_times else 1
+                return 1
+
+            def CloseHandle(self, h):
+                self.closed_handles.append(h)
+                return 1
+
+        orig_get_win32 = fc._get_win32
+        try:
+            fake_ok = _FakeK32(fail_lock_times=2)
+            fc._get_win32 = lambda: fake_ok
+            ej = fc.eject_msc_drive("Z:\\", retry_count=3, retry_delay_s=0.05)
+            self.assertTrue(ej["ok"])
+            self.assertEqual(fake_ok.lock_calls, 3)
+            self.assertEqual(
+                fake_ok.ioctls,
+                [
+                    fc._FSCTL_LOCK_VOLUME,
+                    fc._FSCTL_LOCK_VOLUME,
+                    fc._FSCTL_LOCK_VOLUME,
+                    fc._FSCTL_DISMOUNT_VOLUME,
+                    fc._IOCTL_STORAGE_MEDIA_REMOVAL,
+                    fc._IOCTL_STORAGE_EJECT_MEDIA,
+                ],
+            )
+            self.assertEqual(fake_ok.closed_handles, [1234])
+
+            fake_fail = _FakeK32(fail_lock_times=99)
+            fc._get_win32 = lambda: fake_fail
+            with self.assertRaises(RuntimeError) as ctx:
+                fc.eject_msc_drive("Z:\\", retry_count=3, retry_delay_s=0.05)
+            self.assertIn("无法锁定飞控 U 盘", str(ctx.exception))
+            self.assertEqual(fake_fail.lock_calls, 3)
+            self.assertEqual(fake_fail.closed_handles, [1234])
+        finally:
+            fc._get_win32 = orig_get_win32
+
+        # Helper to build mock FC manager for erase state tests
+        def run_erase_scenario(summary_sequence, initial_delay=0.06, poll_int=0.02, false_to=0.12, max_dur=0.25):
+            idx = {"i": 0}
+            poll_times = []
+            start_ref = {"t": 0.0}
+
+            def ser_factory(port_name, *_args):
+                if port_name != "COM90":
+                    raise OSError(f"mock port {port_name} not found")
+                def _h(req: bytes) -> bytes:
+                    cmd = req[4]
+                    if cmd == fc.MSP_FC_VARIANT:
+                        return _msp_reply(cmd, b"BTFL")
+                    if cmd == fc.MSP_API_VERSION:
+                        return _msp_reply(cmd, bytes([0, 1, 47]))
+                    if cmd == fc.MSP_FC_VERSION:
+                        return _msp_reply(cmd, bytes([20, 12, 2]))
+                    if cmd == fc.MSP_BOARD_INFO:
+                        return _msp_reply(cmd, b"B473")
+                    if cmd == fc.MSP_BOXIDS:
+                        return _msp_reply(cmd, bytes([0, 1]))
+                    if cmd == fc.MSP_STATUS:
+                        return _msp_reply(cmd, struct.pack("<HHHII", 250, 0, 0x07, 0, 0))
+                    if cmd == fc.MSP_DATAFLASH_ERASE:
+                        start_ref["t"] = time.monotonic()
+                        return _msp_reply(cmd, b"")
+                    if cmd == fc.MSP_DATAFLASH_SUMMARY:
+                        if start_ref["t"] > 0:
+                            poll_times.append(time.monotonic() - start_ref["t"])
+                        j = min(idx["i"], len(summary_sequence) - 1)
+                        idx["i"] += 1
+                        flags, used = summary_sequence[j]
+                        return _msp_reply(cmd, struct.pack("<BIII", flags, 128, 16 * 1024 * 1024, used))
+                    return _msp_reply(cmd, b"")
+                return _MockFCSerial(_h)
+
+            mgr = fc.FCBlackboxManager(
+                list_ports_fn=lambda: [{"port": "COM90", "priority": 100, "desc": "STM32"}],
+                open_serial_fn=ser_factory,
+                list_drives_fn=lambda: [],
+                erase_initial_delay_s=initial_delay,
+                erase_poll_interval_s=poll_int,
+                erase_false_ready_timeout_s=false_to,
+                erase_max_duration_s=max_dur,
+            )
+            res = mgr.start_erase_flash(confirm=True, expected_port="COM90")
+            self.assertEqual(res["state"], "erasing")
+            deadline = time.monotonic() + 2.0
+            st = mgr.get_status()
+            while st["state"] == "erasing" and time.monotonic() < deadline:
+                time.sleep(0.02)
+                st = mgr.get_status()
+            return st, poll_times
+
+        # 2a) Normal completion: initial summary (probe=ready/4096), erase_summary1=(busy/4096), erase_summary2=(ready/0)
+        st_ok, pt_ok = run_erase_scenario([(0x03, 4096), (0x02, 4096), (0x03, 0)])
+        self.assertEqual(st_ok["state"], "erase_done")
+        self.assertEqual(st_ok["erase"]["current_used_bytes"], 0)
+        self.assertGreaterEqual(pt_ok[0], 0.045, "Erase poll must wait initial delay before first poll")
+
+        # 2b) False-ready failure: chip keeps reporting ready=True while used_bytes > 0 past threshold
+        st_false, _ = run_erase_scenario([(0x03, 4096)], false_to=0.10, max_dur=0.60)
+        self.assertEqual(st_false["state"], "erase_error")
+        self.assertIn("未归零", st_false["erase"]["error"])
+
+        # 2c) Timeout failure: chip stays busy (ready=False) beyond max duration
+        st_to, _ = run_erase_scenario([(0x03, 4096), (0x02, 4096)], max_dur=0.12)
+        self.assertEqual(st_to["state"], "erase_error")
+        self.assertIn("超时", st_to["erase"]["error"])
+
+    def test_fc_http_endpoints_end_to_end_mock(self):
+        with tempfile.TemporaryDirectory() as td:
+            msc_dir = os.path.join(td, "mock_msc")
+            dest_dir = os.path.join(td, "footage")
+            os.makedirs(msc_dir)
+            os.makedirs(dest_dir)
+            with open(os.path.join(msc_dir, "btfl_001.bbl"), "wb") as f:
+                f.write(_make_mock_bbl_bytes(25000))
+
+            hw = {"mode": "fc", "used": 25000, "erase_polls": 0}
+
+            def ser_factory(port_name, *_args):
+                if port_name != "COM95":
+                    raise OSError(f"mock port {port_name} not found")
+                def _h(req: bytes) -> bytes:
+                    cmd = req[4]
+                    if cmd == fc.MSP_FC_VARIANT:
+                        return _msp_reply(cmd, b"BTFL")
+                    if cmd == fc.MSP_API_VERSION:
+                        return _msp_reply(cmd, bytes([0, 1, 47]))
+                    if cmd == fc.MSP_FC_VERSION:
+                        return _msp_reply(cmd, bytes([20, 12, 2]))
+                    if cmd == fc.MSP_BOARD_INFO:
+                        return _msp_reply(cmd, b"B473")
+                    if cmd == fc.MSP_BOXIDS:
+                        return _msp_reply(cmd, bytes([0, 1]))
+                    if cmd == fc.MSP_STATUS:
+                        return _msp_reply(cmd, struct.pack("<HHHII", 250, 0, 0x07, 0, 0))
+                    if cmd == fc.MSP_DATAFLASH_SUMMARY:
+                        if hw["used"] > 0 and hw["erase_polls"] > 0:
+                            hw["erase_polls"] += 1
+                            if hw["erase_polls"] >= 3:
+                                hw["used"] = 0
+                                return _msp_reply(cmd, struct.pack("<BIII", 0x03, 128, 16 * 1024 * 1024, 0))
+                            return _msp_reply(cmd, struct.pack("<BIII", 0x02, 128, 16 * 1024 * 1024, hw["used"]))
+                        return _msp_reply(cmd, struct.pack("<BIII", 0x03, 128, 16 * 1024 * 1024, hw["used"]))
+                    if cmd == fc.MSP_REBOOT:
+                        hw["mode"] = "msc"
+                        return _msp_reply(cmd, b"")
+                    if cmd == fc.MSP_DATAFLASH_ERASE:
+                        hw["erase_polls"] = 1
+                        return _msp_reply(cmd, b"")
+                    return _msp_reply(cmd, b"")
+                return _MockFCSerial(_h)
+
+            def mock_ports():
+                return [{"port": "COM95", "priority": 100, "desc": "Mock BTFL"}] if hw["mode"] == "fc" else []
+
+            def mock_drives():
+                if hw["mode"] == "msc":
+                    return [{"root": msc_dir, "label": "BETAFLIGHT", "total_bytes": 16 * 1024 * 1024, "free_bytes": 16 * 1024 * 1024}]
+                return []
+
+            def mock_eject(letter, retries, delay):
+                hw["mode"] = "fc"
+
+            mock_mgr = fc.FCBlackboxManager(
+                list_ports_fn=mock_ports,
+                open_serial_fn=ser_factory,
+                list_drives_fn=mock_drives,
+                eject_fn=mock_eject,
+                erase_initial_delay_s=0.05,
+                erase_poll_interval_s=0.03,
+                erase_false_ready_timeout_s=0.5,
+                erase_max_duration_s=1.0,
+            )
+
+            orig_mgr = srv.fc_manager
+            srv.fc_manager = mock_mgr
+            port = srv.find_free_port(18810)
+            httpd = ThreadingHTTPServer(("127.0.0.1", port), srv.Handler)
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            base = f"http://127.0.0.1:{port}"
+
+            def req(method, path, body=None):
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                r = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+                try:
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    raw = e.read().decode("utf-8", errors="replace")
+                    code = e.code
+                    e.close()
+                    return code, json.loads(raw)
+
+            try:
+                st, d = req("GET", "/api/fc/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(d["state"], "fc_connected")
+                self.assertEqual(d["fc"]["port"], "COM95")
+
+                st, d = req("POST", "/api/fc/enter-msc", {"expected_port": "COM95"})
+                self.assertEqual(st, 200)
+                self.assertEqual(d["state"], "waiting_msc")
+
+                st, d = req("GET", "/api/fc/status")
+                self.assertEqual(st, 200)
+                self.assertEqual(d["state"], "msc_mounted")
+                self.assertEqual(len(d["msc"]["files"]), 1)
+
+                # Reject path traversal via HTTP 400
+                st, _ = req("POST", "/api/fc/export-bbl", {"drive": msc_dir, "files": ["../evil.bbl"], "dest_dir": dest_dir})
+                self.assertEqual(st, 400)
+
+                # Valid export
+                st, d = req("POST", "/api/fc/export-bbl", {"drive": msc_dir, "files": ["btfl_001.bbl"], "dest_dir": dest_dir})
+                self.assertEqual(st, 200)
+                self.assertEqual(d["copied_count"], 1)
+                self.assertTrue(os.path.isfile(os.path.join(dest_dir, "btfl_001.bbl")))
+
+                # Eject MSC back to FC serial mode
+                st, d = req("POST", "/api/fc/eject-msc", {"drive": msc_dir})
+                self.assertEqual(st, 200)
+
+                # Erase validation gates (including mismatched expected_port rejection)
+                st, _ = req("POST", "/api/fc/erase-flash", {"confirm": False, "expected_port": "COM95"})
+                self.assertEqual(st, 400)
+                st, _ = req("POST", "/api/fc/erase-flash", {"confirm": "true", "expected_port": "COM95"})
+                self.assertEqual(st, 400)
+                st_mismatch, _ = req("POST", "/api/fc/erase-flash", {"confirm": True, "expected_port": "COM88"})
+                self.assertNotEqual(st_mismatch, 200)
+                self.assertEqual(hw["erase_polls"], 0)
+
+                # Start erase + immediate duplicate request returns 409 conflict
+                st, d = req("POST", "/api/fc/erase-flash", {"confirm": True, "expected_port": "COM95"})
+                self.assertEqual(st, 200)
+                self.assertEqual(d["state"], "erasing")
+                st_dup, _ = req("POST", "/api/fc/erase-flash", {"confirm": True, "expected_port": "COM95"})
+                self.assertEqual(st_dup, 409)
+
+                # Poll until erase_done, then ack=1 returns to fc_connected with 0 used_bytes
+                deadline = time.monotonic() + 2.0
+                cur = d
+                while cur["state"] == "erasing" and time.monotonic() < deadline:
+                    time.sleep(0.03)
+                    _, cur = req("GET", "/api/fc/status")
+                self.assertEqual(cur["state"], "erase_done")
+
+                st, ack_d = req("GET", "/api/fc/status?ack=1")
+                self.assertEqual(st, 200)
+                self.assertEqual(ack_d["state"], "fc_connected")
+                self.assertEqual(ack_d["fc"]["flash"]["used_bytes"], 0)
+            finally:
+                srv.fc_manager = orig_mgr
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":
