@@ -29,11 +29,55 @@ enum Commands {
     AlignLog { log: PathBuf, mp4s: Vec<PathBuf> },
     /// Scan a footage folder, auto-group DJI 4GB splits, and pair with logs
     PairFolder { folder: PathBuf },
+    /// Encode a 16-bit PCM WAV into a standalone pure-Rust ALAC MP4
+    EncodeAlac { wav: PathBuf, out_mp4: PathBuf },
+    /// Mux a 16-bit PCM WAV into 1 or more DJI O4 MP4s via pure-Rust ALAC + box muxer
+    MuxMp4 {
+        wav: PathBuf,
+        out_mp4: PathBuf,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        offset_s: f64,
+        mp4s: Vec<PathBuf>,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::EncodeAlac { wav, out_mp4 } => {
+            let (sr, pcm) = fpv_core::alac::read_wav_pcm16_stereo(&wav)?;
+            let alac = fpv_core::alac::encode_pcm16_stereo_to_alac(&pcm, sr)?;
+            std::fs::write(&out_mp4, alac.build_standalone_mp4())?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "frames": alac.total_frames,
+                    "packets": alac.packet_sizes.len(),
+                    "last_packet_frames": alac.packet_frame_counts.last().copied().unwrap_or(0),
+                })
+            );
+        }
+        Commands::MuxMp4 {
+            wav,
+            out_mp4,
+            offset_s,
+            mp4s,
+        } => {
+            let (sr, pcm) = fpv_core::alac::read_wav_pcm16_stereo(&wav)?;
+            let res = fpv_core::mp4_mux::mux_pcm16_into_dji_mp4(
+                &mp4s,
+                &pcm,
+                sr,
+                &out_mp4,
+                offset_s,
+                0.5,
+                false,
+                &[],
+                |m| eprintln!("{m}"),
+                |_| {},
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
         Commands::PairFolder { folder } => {
             let res = fpv_core::pairing::scan_folder_and_pair(&folder)?;
             println!("{}", serde_json::to_string_pretty(&res)?);

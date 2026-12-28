@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+alac-encoder.workspace = true
 chrono.workspace = true
 nalgebra.workspace = true
 realfft.workspace = true

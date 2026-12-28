@@ -1,8 +1,10 @@
+pub mod alac;
 pub mod align;
 pub mod bbl_parser;
 pub mod dsp;
 pub mod error;
 pub mod flylog;
+pub mod mp4_mux;
 pub mod mp4_probe;
 pub mod o4_imu;
 pub mod pairing;
