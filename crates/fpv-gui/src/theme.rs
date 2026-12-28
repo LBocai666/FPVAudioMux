@@ -201,3 +201,32 @@ pub fn format_duration(secs: f64) -> String {
         format!("{rem:.1}s")
     }
 }
+
+/// Paint a crisp dashed rounded border around `rect` (ideal for drag-and-drop empty states).
+pub fn paint_dashed_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    let r = rect.shrink(1.0);
+    let draw_edge = |p0: egui::Pos2, p1: egui::Pos2| {
+        let delta = p1 - p0;
+        let total = delta.length();
+        if total < 1.0 {
+            return;
+        }
+        let dir = delta / total;
+        let mut t = 0.0;
+        while t < total {
+            let end = (t + dash_len).min(total);
+            painter.line_segment([p0 + dir * t, p0 + dir * end], stroke);
+            t += dash_len + gap_len;
+        }
+    };
+    draw_edge(r.left_top(), r.right_top());
+    draw_edge(r.right_top(), r.right_bottom());
+    draw_edge(r.right_bottom(), r.left_bottom());
+    draw_edge(r.left_bottom(), r.left_top());
+}

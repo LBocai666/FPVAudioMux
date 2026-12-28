@@ -32,7 +32,8 @@ use crate::theme::{
     ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_GREEN, ACCENT_GREEN_BG, ACCENT_RED, ACCENT_RED_BG,
     ACCENT_SKY, ACCENT_SKY_DIM, BG_CANVAS, BG_CARD, BG_CARD_ALT, BG_HEADER, BG_INPUT,
     BORDER_ACTIVE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, badge, card_frame,
-    configure_fonts_and_style, format_bytes, format_duration, step_header, subcard_frame,
+    configure_fonts_and_style, format_bytes, format_duration, paint_dashed_rect, step_header,
+    subcard_frame,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub struct FpvAudioMuxApp {
     engine: Arc<PipelineEngine>,
     player: PreviewAudioPlayer,
     fc_modal: FcModalState,
+    brand_icon: Option<egui::TextureHandle>,
 
     mode: AppMode,
 
@@ -91,6 +93,8 @@ pub struct FpvAudioMuxApp {
     preview_stale: bool,
     preview_source_both: PreviewSource,
     preview_full_mode: bool,
+    preview_use_custom_start: bool,
+    preview_custom_start_s: f64,
 
     pro_drawer_open: bool,
     adv_drawer_open: bool,
@@ -120,12 +124,19 @@ impl FpvAudioMuxApp {
         let config = AppConfig::load_default();
         let batch_folder = config.last_folder.clone().unwrap_or_default();
         let custom_output_dir = config.last_output_dir.clone().unwrap_or_default();
+        let icon_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], crate::ICON_64_RGBA);
+        let brand_icon = Some(cc.egui_ctx.load_texture(
+            "fpv_brand_icon",
+            icon_img,
+            egui::TextureOptions::LINEAR,
+        ));
 
         Self {
             config,
             engine: Arc::new(PipelineEngine::new()),
             player: PreviewAudioPlayer::new(),
             fc_modal: FcModalState::default(),
+            brand_icon,
             mode: AppMode::Single,
             single_videos: Vec::new(),
             single_bbl: None,
@@ -145,6 +156,8 @@ impl FpvAudioMuxApp {
             preview_stale: false,
             preview_source_both: PreviewSource::Bbl,
             preview_full_mode: false,
+            preview_use_custom_start: false,
+            preview_custom_start_s: 0.0,
             pro_drawer_open: false,
             adv_drawer_open: false,
             new_preset_name: String::new(),
@@ -428,7 +441,11 @@ impl FpvAudioMuxApp {
             preset: self.config.preset,
             style: self.config.style,
             tuning: self.config.tuning.clamped(),
-            start_s: None,
+            start_s: if !full_render && self.preview_use_custom_start {
+                Some(self.preview_custom_start_s.max(0.0))
+            } else {
+                None
+            },
             clip_duration_s: 20.0,
             full_render,
             response_comp_ms: self.config.response_comp_ms,
@@ -714,6 +731,14 @@ impl FpvAudioMuxApp {
             .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // Embedded crisp brand icon
+                    if let Some(ref tex) = self.brand_icon {
+                        ui.add(
+                            egui::Image::new((tex.id(), Vec2::splat(34.0)))
+                                .corner_radius(CornerRadius::same(7)),
+                        );
+                        ui.add_space(4.0);
+                    }
                     // Brand title
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -820,32 +845,64 @@ impl FpvAudioMuxApp {
                 && self.single_log.is_none()
                 && self.single_external_wav.is_none();
 
+            let single_ready = !self.single_videos.is_empty()
+                && (self.single_external_wav.is_some()
+                    || match self.config.route_mode {
+                        RouteMode::Bbl => self.single_bbl.is_some(),
+                        RouteMode::Log => self.single_log.is_some(),
+                        RouteMode::Both => self.single_bbl.is_some() || self.single_log.is_some(),
+                    });
+
+            if !is_empty {
+                ui.horizontal(|ui| {
+                    if single_ready {
+                        badge(ui, "素材已就绪", ACCENT_GREEN, ACCENT_GREEN_BG);
+                    } else {
+                        badge(ui, "还差一项即可生成", ACCENT_AMBER, ACCENT_AMBER_BG);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("重置全部素材").clicked() {
+                            self.single_videos.clear();
+                            self.single_bbl = None;
+                            self.single_log = None;
+                            self.single_external_wav = None;
+                            self.preview_output = None;
+                            self.preview_stale = false;
+                            self.player.stop();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+
             if is_empty {
-                // Beginner-friendly unified onboarding empty state
-                Frame::new()
+                // Beginner-friendly unified dashed onboarding empty state
+                let drop_resp = Frame::new()
                     .fill(BG_INPUT)
-                    .stroke(Stroke::new(1.2, BORDER_SUBTLE))
+                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(20, 26))
+                    .inner_margin(Margin::symmetric(22, 24))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("把 DJI O4 原片 (.MP4) 和黑匣子 (.bbl) / 遥控日志 (.log) 一起拖到这里")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
+                                RichText::new(
+                                    "把 DJI O4 原片 (.MP4) 和黑匣子 (.bbl) / 遥控日志 (.log) 一起拖到这里",
+                                )
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(5.0);
                             ui.label(
                                 RichText::new(
-                                    "超过 4 GB 的大疆多段视频同时拖入会自动合并 · 拖入整个文件夹会自动切到批量配对",
+                                    "超过 4 GB 的大疆分段视频同时拖入自动合并 · 拖入整个素材目录自动切换批量智能配对",
                                 )
                                 .size(12.0)
                                 .color(TEXT_MUTED),
                             );
                             ui.add_space(14.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space((ui.available_width() - 360.0).max(0.0) * 0.5);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -878,9 +935,32 @@ impl FpvAudioMuxApp {
                                 {
                                     self.ingest_dropped_paths(&[f], ctx);
                                 }
+                                if ui
+                                    .button(
+                                        RichText::new("或者直接选整个文件夹（批量）")
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .clicked()
+                                    && let Some(dir) = rfd::FileDialog::new()
+                                        .set_title("选择飞行素材文件夹")
+                                        .pick_folder()
+                                {
+                                    self.mode = AppMode::Batch;
+                                    self.batch_folder = dir.to_string_lossy().to_string();
+                                    self.config.last_folder = Some(self.batch_folder.clone());
+                                    self.save_config_quietly();
+                                    self.start_batch_scan(ctx);
+                                }
                             });
                         });
                     });
+                paint_dashed_rect(
+                    ui.painter(),
+                    drop_resp.response.rect,
+                    8.0,
+                    5.0,
+                    Stroke::new(1.2, ACCENT_SKY.linear_multiply(0.45)),
+                );
             } else {
                 // Populated clean two-column file slots
                 ui.columns(2, |cols| {
@@ -1173,11 +1253,21 @@ impl FpvAudioMuxApp {
 
             let Some(ref scan_snapshot) = self.batch_scan else {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new("点击「浏览目录」或把素材文件夹直接拖入窗口即可开始自动配对。")
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "点击「浏览目录」或把素材文件夹直接拖入窗口即可开始自动配对。",
+                        )
                         .color(TEXT_MUTED)
                         .size(12.5),
-                );
+                    );
+                    if !self.batch_folder.trim().is_empty()
+                        && Path::new(self.batch_folder.trim()).is_dir()
+                        && ui.small_button("扫描上次目录").clicked()
+                    {
+                        self.start_batch_scan(ctx);
+                    }
+                });
                 return;
             };
 
@@ -1251,6 +1341,27 @@ impl FpvAudioMuxApp {
                                         ui.checkbox(&mut pair.checked, "");
                                         ui.vertical(|ui| {
                                             ui.horizontal(|ui| {
+                                                let has_any_log =
+                                                    pair.bbl.is_some() || pair.log.is_some();
+                                                let is_conf =
+                                                    pair.bbl_confident || pair.log_confident;
+                                                if is_conf {
+                                                    badge(
+                                                        ui,
+                                                        "已匹配",
+                                                        ACCENT_GREEN,
+                                                        ACCENT_GREEN_BG,
+                                                    );
+                                                } else if has_any_log {
+                                                    badge(
+                                                        ui,
+                                                        "待核对",
+                                                        ACCENT_AMBER,
+                                                        ACCENT_AMBER_BG,
+                                                    );
+                                                } else {
+                                                    badge(ui, "未匹配", TEXT_MUTED, BG_INPUT);
+                                                }
                                                 ui.label(
                                                     RichText::new(&pair.video.name)
                                                         .strong()
@@ -1327,6 +1438,11 @@ impl FpvAudioMuxApp {
                                                                 pair.bbl = Some(b.clone());
                                                                 pair.bbl_confident = true;
                                                                 pair.checked = true;
+                                                                if is_preview_sel
+                                                                    && self.preview_output.is_some()
+                                                                {
+                                                                    self.preview_stale = true;
+                                                                }
                                                             }
                                                         }
                                                     });
@@ -1370,6 +1486,11 @@ impl FpvAudioMuxApp {
                                                                 pair.log = Some(l.clone());
                                                                 pair.log_confident = true;
                                                                 pair.checked = true;
+                                                                if is_preview_sel
+                                                                    && self.preview_output.is_some()
+                                                                {
+                                                                    self.preview_stale = true;
+                                                                }
                                                             }
                                                         }
                                                     });
@@ -1466,7 +1587,7 @@ impl FpvAudioMuxApp {
                     let prof = s.profile();
                     let active = self.config.style == *s;
                     let has_mem = self.config.style_memory.contains_key(s.as_str());
-                    let resp = Frame::new()
+                    let inner_resp = Frame::new()
                         .fill(if active {
                             Color32::from_rgb(23, 44, 62)
                         } else {
@@ -1497,10 +1618,20 @@ impl FpvAudioMuxApp {
                                     .color(TEXT_MUTED)
                                     .size(11.5),
                             );
-                        })
+                        });
+                    let resp = inner_resp
                         .response
                         .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(prof.desc);
+                    if resp.hovered() && !active {
+                        cols[i].painter().rect_stroke(
+                            resp.rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0, ACCENT_SKY.linear_multiply(0.55)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     if resp.clicked() {
                         self.config.switch_style(*s);
@@ -1683,6 +1814,29 @@ impl FpvAudioMuxApp {
                     self.trigger_preview(true, ctx);
                 }
 
+                // Compact optional custom start time for 20s preview
+                if ui
+                    .checkbox(&mut self.preview_use_custom_start, "指定起点")
+                    .on_hover_text("默认自动挑选最活跃的 20s 飞行片段（并避开停录缺口）；勾选后可指定任意起点秒数")
+                    .changed()
+                    && self.preview_output.is_some()
+                {
+                    self.preview_stale = true;
+                }
+                if self.preview_use_custom_start
+                    && ui
+                        .add(
+                            egui::DragValue::new(&mut self.preview_custom_start_s)
+                                .speed(1.0)
+                                .range(0.0..=3600.0)
+                                .suffix("s"),
+                        )
+                        .changed()
+                    && self.preview_output.is_some()
+                {
+                    self.preview_stale = true;
+                }
+
                 // In Both mode: explicit locked preview source selector
                 if self.config.route_mode == RouteMode::Both {
                     ui.separator();
@@ -1793,6 +1947,24 @@ impl FpvAudioMuxApp {
                     };
                     ui.label(RichText::new(&out.fusion_message).color(col).size(11.5));
                 }
+            } else if !self.preview_in_flight {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "点击「试听 20s 活跃段」即可生成可拖动试听波形条（原生引擎约 0.1–0.2 秒即出 · 空格键可随时播放/暂停）",
+                                )
+                                .color(TEXT_MUTED)
+                                .size(12.0),
+                            );
+                        });
+                    });
             }
         });
     }
@@ -1925,7 +2097,7 @@ impl FpvAudioMuxApp {
             let mut reset_key: Option<&'static str> = None;
 
             egui::Grid::new("pro_tuning_grid")
-                .num_columns(3)
+                .num_columns(4)
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
                     for meta in TUNING_META {
@@ -1945,7 +2117,7 @@ impl FpvAudioMuxApp {
                                 .size(12.5),
                             )
                             .on_hover_ui(|ui| {
-                                ui.set_max_width(340.0);
+                                ui.set_max_width(350.0);
                                 ui.label(RichText::new(meta.label).strong().color(ACCENT_SKY));
                                 ui.add_space(3.0);
                                 ui.label(RichText::new(format!("作用：{}", meta.what)).size(12.0));
@@ -1995,6 +2167,12 @@ impl FpvAudioMuxApp {
                                 .color(if is_mod { ACCENT_AMBER } else { TEXT_SECONDARY })
                                 .size(12.0),
                         );
+
+                        ui.label(
+                            RichText::new(short_slider_hint(meta.key))
+                                .color(TEXT_MUTED)
+                                .size(11.5),
+                        );
                         ui.end_row();
                     }
                 });
@@ -2016,12 +2194,13 @@ impl FpvAudioMuxApp {
                         .color(TEXT_SECONDARY)
                         .size(12.0),
                 );
-                ui.add(
+                let te = ui.add(
                     egui::TextEdit::singleline(&mut self.new_preset_name)
                         .desired_width(220.0)
                         .hint_text("例如：室内涵道轻柔 / 5寸炸街..."),
                 );
-                if ui.button("保存当前组合").clicked() {
+                let submit_enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("保存当前组合").clicked() || submit_enter {
                     match self.config.save_custom_preset(&self.new_preset_name) {
                         Ok(cp) => {
                             self.new_preset_name.clear();
@@ -2294,7 +2473,16 @@ impl FpvAudioMuxApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(msg).color(col).strong().size(13.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(msg).color(col).strong().size(13.0));
+                            if let Some(first) = self.job_results.first() {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("打开输出目录").clicked() {
+                                        reveal_in_explorer(&first.mux.output_path);
+                                    }
+                                });
+                            }
+                        });
                     });
             }
 
@@ -2342,6 +2530,13 @@ impl FpvAudioMuxApp {
                     });
                     ui.add_space(4.0);
                 }
+                ui.label(
+                    RichText::new(
+                        "提示：直接将生成文件拖入 Gyroflow 增稳（自动识别 DJI O4P；选择性 Trim 裁切导出推荐 .mp4 + AAC 或 .mov + PCM）。",
+                    )
+                    .color(TEXT_MUTED)
+                    .size(11.5),
+                );
             }
 
             if !self.job_errors.is_empty() {
@@ -2430,6 +2625,15 @@ impl eframe::App for FpvAudioMuxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_background_workers();
+
+        // Spacebar toggles preview play/pause when no text field is focused
+        if self.player.has_track()
+            && !self.fc_modal.open
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Space))
+        {
+            self.player.toggle_play_pause();
+        }
 
         // Handle OS file drops anywhere in window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2549,6 +2753,21 @@ fn short_style_tagline(style: SoundStyleId) -> &'static str {
     }
 }
 
+fn short_slider_hint(key: &str) -> &'static str {
+    match key {
+        "pitch_scale" => "左低沉大机 / 右轻盈高亢",
+        "motor_crispness" => "左丝滑涡轮 / 右清脆切音",
+        "body_thickness" => "左清瘦不闷 / 右厚实推背",
+        "air_whoosh" => "左零风噪 / 右高速切风感",
+        "propwash_rip" => "左全程顺滑 / 右急弯撕裂",
+        "deharsh" => "左生猛直出 / 右温润耐听",
+        "dynamic_breath" => "左平稳贴底 / 右推油张力",
+        "stereo_width" => "左居中扎实 / 右宽阔声场",
+        "loudness_db" => "成片最终输出相对响度",
+        _ => "",
+    }
+}
+
 fn format_slider_val(val: f64, unit: &str) -> String {
     match unit {
         "x" => format!("{val:.2}×"),
@@ -2582,5 +2801,32 @@ fn reveal_in_explorer(file_path: &str) {
     #[cfg(not(windows))]
     {
         let _ = file_path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_value_and_hint_formatting_cover_all_9_tuning_keys() {
+        assert_eq!(format_slider_val(1.0, "x"), "1.00×");
+        assert_eq!(format_slider_val(0.62, "%"), "62%");
+        assert_eq!(format_slider_val(-4.0, "dB"), "-4.0 dB");
+        for m in TUNING_META {
+            assert!(
+                !short_slider_hint(m.key).is_empty(),
+                "missing hint for {}",
+                m.key
+            );
+        }
+    }
+
+    #[test]
+    fn case_insensitive_path_comparison_works() {
+        assert!(paths_equal_ci(
+            Path::new(r"C:\Temp\Demo"),
+            Path::new(r"c:\temp\demo")
+        ));
     }
 }

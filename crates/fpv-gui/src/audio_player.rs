@@ -261,3 +261,58 @@ impl Drop for PreviewAudioPlayer {
         self.stop_current_source();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seekable_pcm_source_preserves_stereo_alignment_pause_seek_and_stop() {
+        let pcm = Arc::new(vec![
+            [1000i16, -1000],
+            [2000, -2000],
+            [3000, -3000],
+            [4000, -4000],
+        ]);
+        let track = Arc::new(SharedTrack {
+            pcm,
+            sample_rate: 48_000,
+            frame_pos: AtomicUsize::new(0),
+            playing: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
+            volume_bits: AtomicU32::new(1.0f32.to_bits()),
+        });
+        let mut src = SeekablePcmSource::new(Arc::clone(&track));
+        assert_eq!(src.channels().get(), 2);
+        assert_eq!(src.sample_rate().get(), 48_000);
+
+        // Frame 0 left & right
+        let l0 = src.next().unwrap();
+        let r0 = src.next().unwrap();
+        assert!((l0 - 1000.0 / 32768.0).abs() < 1e-6);
+        assert!((r0 + 1000.0 / 32768.0).abs() < 1e-6);
+
+        // Pause outputs silence without advancing frame_pos (still at frame 1)
+        track.playing.store(false, Ordering::Release);
+        assert_eq!(src.next().unwrap(), 0.0);
+        assert_eq!(src.next().unwrap(), 0.0);
+        assert_eq!(track.frame_pos.load(Ordering::Acquire), 1);
+
+        // Seek directly to frame 3 and resume
+        track.frame_pos.store(3, Ordering::Release);
+        track.playing.store(true, Ordering::Release);
+        let l3 = src.next().unwrap();
+        let r3 = src.next().unwrap();
+        assert!((l3 - 4000.0 / 32768.0).abs() < 1e-6);
+        assert!((r3 + 4000.0 / 32768.0).abs() < 1e-6);
+
+        // End of buffer auto-pauses cleanly
+        assert_eq!(src.next().unwrap(), 0.0);
+        assert_eq!(src.next().unwrap(), 0.0);
+        assert!(!track.playing.load(Ordering::Acquire));
+
+        // Stop flag terminates iterator
+        track.stopped.store(true, Ordering::Release);
+        assert!(src.next().is_none());
+    }
+}

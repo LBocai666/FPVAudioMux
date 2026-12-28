@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use eframe::egui::{IconData, ViewportBuilder};
 
-const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+pub(crate) const ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
 fn main() -> eframe::Result {
     let icon = IconData {
