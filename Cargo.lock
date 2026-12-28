@@ -421,6 +421,7 @@ dependencies = [
  "rayon",
  "realfft",
  "serde",
+ "serde_json",
  "sha2",
  "telemetry-parser",
  "thiserror",
