@@ -21,11 +21,28 @@ enum Commands {
     },
     /// Probe an MP4/MOV container natively without ffprobe
     ProbeMp4 { path: PathBuf },
+    /// Extract DJI O4 IMU angular velocities directly via telemetry-parser
+    ExtractO4 { paths: Vec<PathBuf> },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::ExtractO4 { paths } => {
+            let t0 = std::time::Instant::now();
+            let o4 = fpv_core::o4_imu::load_o4_omega_sequence(&paths, |_| {})?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let out = serde_json::json!({
+                "camera_model": o4.camera_model,
+                "quaternion_count": o4.quaternion_count,
+                "omega_count": o4.t_s.len(),
+                "t_first_s": o4.t_s.first().copied().unwrap_or(0.0),
+                "t_last_s": o4.t_s.last().copied().unwrap_or(0.0),
+                "total_video_duration_s": o4.total_video_duration_s,
+                "extract_ms": (ms * 100.0).round() / 100.0,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Commands::ProbeMp4 { path } => {
             let info = fpv_core::mp4_probe::probe_video_info(&path)?;
             println!("{}", serde_json::to_string_pretty(&info)?);
