@@ -1261,6 +1261,9 @@ pub fn merge_and_inject_alac_into_dji_mp4_cancellable(
     let mut orig_total_size = 0u64;
 
     for (idx, p) in orig_mp4_paths.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(FpvError::InvalidArgument("任务已被用户取消".into()));
+        }
         let info = read_mp4_layout(p)?;
         orig_total_size += info.file_size;
         if !info.moov_at_end {
@@ -1683,6 +1686,147 @@ mod tests {
         let (p3, ov3) = publish_temp_mp4(&t3, &des, std::slice::from_ref(&src), true).unwrap();
         assert!(p3.to_string_lossy().ends_with("orig_v02_bbl_audio.mp4"));
         assert!(!ov3);
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    fn build_synthetic_mp4(path: &Path, mdat_payload_len: usize) {
+        let ftyp = pack_box(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let mdat_payload = vec![0xA5u8; mdat_payload_len];
+        let mdat = pack_box(b"mdat", &mdat_payload);
+        let chunk_off = (ftyp.len() + 8) as u32;
+
+        // Build minimal valid moov: mvhd + 1 vide trak (tkhd, mdia{mdhd, hdlr, minf{stbl{stsd, stts, stsc, stsz, stco}}})
+        let mut mvhd_pl = vec![0u8; 100];
+        mvhd_pl[12..16].copy_from_slice(&60_000u32.to_be_bytes());
+        mvhd_pl[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        mvhd_pl[96..100].copy_from_slice(&2u32.to_be_bytes()); // next_track_id = 2
+
+        let mut tkhd_pl = vec![0u8; 84];
+        tkhd_pl[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_id = 1
+        tkhd_pl[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+
+        let mut mdhd_pl = vec![0u8; 24];
+        mdhd_pl[12..16].copy_from_slice(&60_000u32.to_be_bytes());
+        mdhd_pl[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+
+        let mut hdlr_pl = vec![0u8; 25];
+        hdlr_pl[8..12].copy_from_slice(b"vide");
+
+        let mut stsd_pl = vec![0u8; 24];
+        stsd_pl[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_pl[8..12].copy_from_slice(&16u32.to_be_bytes());
+        stsd_pl[12..16].copy_from_slice(b"hvc1");
+
+        let mut stts_pl = vec![0u8; 16];
+        stts_pl[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts_pl[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stts_pl[12..16].copy_from_slice(&60_000u32.to_be_bytes());
+
+        let mut stsc_pl = vec![0u8; 20];
+        stsc_pl[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsc_pl[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stsc_pl[12..16].copy_from_slice(&1u32.to_be_bytes());
+        stsc_pl[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+        let mut stsz_pl = vec![0u8; 12];
+        stsz_pl[4..8].copy_from_slice(&(mdat_payload_len as u32).to_be_bytes());
+        stsz_pl[8..12].copy_from_slice(&1u32.to_be_bytes());
+
+        let mut stco_pl = vec![0u8; 12];
+        stco_pl[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco_pl[8..12].copy_from_slice(&chunk_off.to_be_bytes());
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&pack_box(b"stsd", &stsd_pl));
+        stbl_body.extend_from_slice(&pack_box(b"stts", &stts_pl));
+        stbl_body.extend_from_slice(&pack_box(b"stsc", &stsc_pl));
+        stbl_body.extend_from_slice(&pack_box(b"stsz", &stsz_pl));
+        stbl_body.extend_from_slice(&pack_box(b"stco", &stco_pl));
+
+        let minf = pack_box(b"minf", &pack_box(b"stbl", &stbl_body));
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&pack_box(b"mdhd", &mdhd_pl));
+        mdia_body.extend_from_slice(&pack_box(b"hdlr", &hdlr_pl));
+        mdia_body.extend_from_slice(&minf);
+        let mdia = pack_box(b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&pack_box(b"tkhd", &tkhd_pl));
+        trak_body.extend_from_slice(&mdia);
+        let trak = pack_box(b"trak", &trak_body);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&pack_box(b"mvhd", &mvhd_pl));
+        moov_body.extend_from_slice(&trak);
+        let moov = pack_box(b"moov", &moov_body);
+
+        let mut out = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len());
+        out.extend_from_slice(&ftyp);
+        out.extend_from_slice(&mdat);
+        out.extend_from_slice(&moov);
+        fs::write(path, &out).unwrap();
+    }
+
+    #[test]
+    fn mid_copy_cancellation_removes_temp_file_without_publishing() {
+        let td = std::env::temp_dir().join(format!("fpv_mux_cancel_mid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+
+        // Two synthetic valid segments (each 9 MiB > 8 MiB copy buffer so progress fires mid-stream)
+        let seg1 = td.join("seg1.mp4");
+        let seg2 = td.join("seg2.mp4");
+        build_synthetic_mp4(&seg1, 9 * 1024 * 1024);
+        build_synthetic_mp4(&seg2, 9 * 1024 * 1024);
+
+        let pcm = vec![[1200i16, -1200i16]; 48_000];
+        let alac = encode_pcm16_stereo_to_alac(&pcm, 48_000).unwrap();
+        let out_mp4 = td.join("merged_cancelled.mp4");
+        let cancel = AtomicBool::new(false);
+        let mut seen_tmp_during_copy = false;
+        let mut progress_calls = 0usize;
+
+        let err = merge_and_inject_alac_into_dji_mp4_cancellable(
+            &[seg1.clone(), seg2.clone()],
+            Some(&alac),
+            &out_mp4,
+            false,
+            Some(&cancel),
+            |p| {
+                progress_calls += 1;
+                if p > 0.0 {
+                    // Confirm a real .tmp file exists mid-copy before flipping cancel!
+                    if fs::read_dir(&td).unwrap().any(|e| {
+                        e.ok()
+                            .is_some_and(|x| x.file_name().to_string_lossy().ends_with(".tmp"))
+                    }) {
+                        seen_tmp_during_copy = true;
+                    }
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("取消"), "err={err}");
+        assert!(
+            progress_calls >= 1 && seen_tmp_during_copy,
+            "cancel must fire mid-copy after .tmp was created (calls={progress_calls}, seen_tmp={seen_tmp_during_copy})"
+        );
+        assert!(
+            !out_mp4.exists(),
+            "cancelled mux must never publish final mp4"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&td)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "mid-copy cancel leaked .tmp files: {leftovers:?}"
+        );
 
         let _ = fs::remove_dir_all(&td);
     }

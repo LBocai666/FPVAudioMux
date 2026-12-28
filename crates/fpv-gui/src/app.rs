@@ -782,6 +782,9 @@ impl FpvAudioMuxApp {
                     },
                     JobBgMsg::Finished(res) => {
                         self.job_running = false;
+                        if self.gyroflow_exe.as_ref().is_none_or(|p| !p.is_file()) {
+                            self.gyroflow_exe = detect_gyroflow_exe();
+                        }
                         match res {
                             Ok(summary) => {
                                 if summary.cancelled {
@@ -2211,11 +2214,17 @@ impl FpvAudioMuxApp {
             Stroke::new(2.0, Color32::WHITE),
         );
 
+        let display_dur = if self.player.has_track() {
+            self.player.duration_s()
+        } else {
+            out.duration_s
+        };
+
         // Hover preview cursor + timestamp tooltip (aligned with inner waveform span)
         if let Some(hpos) = resp.hover_pos() {
             let hf = ((hpos.x - (rect.left() + pad_x)) / inner_w).clamp(0.0, 1.0);
             let hover_x = rect.left() + pad_x + inner_w * hf;
-            let hover_s = hf as f64 * self.player.duration_s();
+            let hover_s = hf as f64 * display_dur;
             painter.line_segment(
                 [
                     Pos2::new(hover_x, rect.top() + 3.0),
@@ -2236,7 +2245,7 @@ impl FpvAudioMuxApp {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format_duration(self.player.duration_s()))
+                    RichText::new(format_duration(display_dur))
                         .monospace()
                         .color(TEXT_MUTED)
                         .size(11.5),
@@ -2676,48 +2685,57 @@ impl FpvAudioMuxApp {
                 let mut gyroflow_open_req: Option<String> = None;
                 for res in &self.job_results {
                     subcard_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            badge(
-                                ui,
-                                &res.mode_tag.to_uppercase(),
-                                ACCENT_GREEN,
-                                ACCENT_GREEN_BG,
-                            );
-                            let fname = Path::new(&res.mux.output_path)
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| res.mux.output_path.clone());
-                            ui.label(RichText::new(fname).strong().monospace().size(12.5));
-                            ui.label(
-                                RichText::new(format_bytes(res.mux.output_size))
-                                    .color(TEXT_MUTED)
-                                    .size(12.0),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("打开所在文件夹").clicked() {
-                                    reveal_in_explorer(&res.mux.output_path);
+                        // Reserve right-aligned action buttons first so long filenames truncate
+                        // cleanly instead of clipping or overlapping buttons at 840px min width.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("打开所在文件夹").clicked() {
+                                reveal_in_explorer(&res.mux.output_path);
+                            }
+                            if let Some(ref gf_exe) = self.gyroflow_exe {
+                                let gf_btn = egui::Button::new(
+                                    RichText::new("用 Gyroflow 打开")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_SKY_DIM)
+                                .stroke(Stroke::new(1.0, ACCENT_SKY))
+                                .small();
+                                if ui
+                                    .add(gf_btn)
+                                    .on_hover_text(format!(
+                                        "以独立窗口启动 {} 并载入此无损母版",
+                                        gf_exe.display()
+                                    ))
+                                    .clicked()
+                                {
+                                    gyroflow_open_req = Some(res.mux.output_path.clone());
                                 }
-                                if let Some(ref gf_exe) = self.gyroflow_exe {
-                                    let gf_btn = egui::Button::new(
-                                        RichText::new("用 Gyroflow 打开")
-                                            .size(12.0)
-                                            .strong()
-                                            .color(Color32::WHITE),
+                            }
+
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                badge(
+                                    ui,
+                                    &res.mode_tag.to_uppercase(),
+                                    ACCENT_GREEN,
+                                    ACCENT_GREEN_BG,
+                                );
+                                ui.label(
+                                    RichText::new(format_bytes(res.mux.output_size))
+                                        .color(TEXT_MUTED)
+                                        .size(12.0),
+                                );
+                                let fname = Path::new(&res.mux.output_path)
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| res.mux.output_path.clone());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(fname).strong().monospace().size(12.5),
                                     )
-                                    .fill(ACCENT_SKY_DIM)
-                                    .stroke(Stroke::new(1.0, ACCENT_SKY))
-                                    .small();
-                                    if ui
-                                        .add(gf_btn)
-                                        .on_hover_text(format!(
-                                            "以独立窗口启动 {} 并载入此无损母版",
-                                            gf_exe.display()
-                                        ))
-                                        .clicked()
-                                    {
-                                        gyroflow_open_req = Some(res.mux.output_path.clone());
-                                    }
-                                }
+                                    .truncate(),
+                                )
+                                .on_hover_text(&res.mux.output_path);
                             });
                         });
                         if let Some(ref al) = res.align {
@@ -2999,17 +3017,32 @@ fn format_slider_val(val: f64, unit: &str) -> String {
     }
 }
 
+fn strip_win_extended_prefix(path: &str) -> String {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 8 && bytes.starts_with(br"\\?\") && bytes[4..8].eq_ignore_ascii_case(br"unc\")
+    {
+        format!(r"\\{}", &trimmed[8..])
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn paths_equal_ci(a: &Path, b: &Path) -> bool {
-    let na = std::fs::canonicalize(a)
-        .unwrap_or_else(|_| a.to_path_buf())
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_ascii_lowercase();
-    let nb = std::fs::canonicalize(b)
-        .unwrap_or_else(|_| b.to_path_buf())
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_ascii_lowercase();
+    let na = strip_win_extended_prefix(
+        &std::fs::canonicalize(a)
+            .unwrap_or_else(|_| a.to_path_buf())
+            .to_string_lossy(),
+    )
+    .to_ascii_lowercase();
+    let nb = strip_win_extended_prefix(
+        &std::fs::canonicalize(b)
+            .unwrap_or_else(|_| b.to_path_buf())
+            .to_string_lossy(),
+    )
+    .to_ascii_lowercase();
     na == nb
 }
 
@@ -3066,8 +3099,7 @@ fn detect_gyroflow_exe() -> Option<PathBuf> {
 }
 
 fn build_gyroflow_open_args(file_path: &str) -> (&'static str, String) {
-    let clean = file_path.trim().trim_start_matches(r"\\?\").to_string();
-    ("--open", clean)
+    ("--open", strip_win_extended_prefix(file_path))
 }
 
 fn launch_gyroflow(gyroflow_exe: &Path, file_path: &str) -> Result<(), String> {
@@ -3078,9 +3110,14 @@ fn launch_gyroflow(gyroflow_exe: &Path, file_path: &str) -> Result<(), String> {
         ));
     }
     let (flag, target) = build_gyroflow_open_args(file_path);
+    if target.is_empty() || !Path::new(&target).is_file() {
+        return Err(format!(
+            "未找到要打开的成片文件（可能已被移动或删除）: {target}"
+        ));
+    }
     let mut cmd = Command::new(gyroflow_exe);
     cmd.arg(flag)
-        .arg(target)
+        .arg(&target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -3096,8 +3133,7 @@ fn launch_gyroflow(gyroflow_exe: &Path, file_path: &str) -> Result<(), String> {
 }
 
 fn build_explorer_select_args(file_path: &str) -> (String, String) {
-    let clean = file_path.trim().trim_start_matches(r"\\?\").to_string();
-    ("/select,".to_string(), clean)
+    ("/select,".to_string(), strip_win_extended_prefix(file_path))
 }
 
 fn reveal_in_explorer(file_path: &str) {
@@ -3503,23 +3539,49 @@ mod tests {
     }
 
     #[test]
-    fn gyroflow_open_args_strips_extended_prefix_and_missing_exe_errors() {
+    fn gyroflow_open_args_strips_extended_and_unc_prefix_and_validates_files() {
         let (flag, target) =
             build_gyroflow_open_args(r"  \\?\H:\飞行 测试\out\DJI_0013_bbl_audio.mp4 ");
         assert_eq!(flag, "--open");
         assert_eq!(target, r"H:\飞行 测试\out\DJI_0013_bbl_audio.mp4");
 
-        let missing = std::env::temp_dir().join("definitely_no_such_gyroflow_exe_999999.exe");
-        let err = launch_gyroflow(&missing, &target).unwrap_err();
+        let (unc_flag, unc_target) =
+            build_gyroflow_open_args(r"\\?\UNC\nas\fpv clips\DJI_0013_bbl_audio.mp4");
+        assert_eq!(unc_flag, "--open");
+        assert_eq!(unc_target, r"\\nas\fpv clips\DJI_0013_bbl_audio.mp4");
+
+        let (exp_flag, exp_unc) =
+            build_explorer_select_args(r"\\?\unc\nas\fpv clips\DJI_0013_bbl_audio.mp4");
+        assert_eq!(exp_flag, "/select,");
+        assert_eq!(exp_unc, r"\\nas\fpv clips\DJI_0013_bbl_audio.mp4");
+
+        let missing_exe = std::env::temp_dir().join("definitely_no_such_gyroflow_exe_999999.exe");
+        let err = launch_gyroflow(&missing_exe, &target).unwrap_err();
         assert!(err.contains("未找到 Gyroflow"), "err={err}");
+
+        // Existing exe + missing output mp4 must fail cleanly before spawning
+        let root = std::env::temp_dir().join(format!("fpv_gui_gf_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_exe = root.join("Gyroflow.exe");
+        std::fs::write(&fake_exe, b"stub").unwrap();
+        let missing_mp4 = root.join("deleted_output.mp4");
+        let err_missing = launch_gyroflow(&fake_exe, &missing_mp4.to_string_lossy()).unwrap_err();
+        assert!(
+            err_missing.contains("未找到要打开的成片文件"),
+            "err={err_missing}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+    fn collect_shape_text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
-            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+            }
             egui::epaint::Shape::Vec(v) => {
                 for s in v {
-                    collect_shape_texts(s, out);
+                    collect_shape_text_rects(s, out);
                 }
             }
             _ => {}
@@ -3527,66 +3589,88 @@ mod tests {
     }
 
     #[test]
-    fn headless_egui_result_card_hides_or_shows_gyroflow_button() {
+    fn headless_egui_result_card_hides_or_shows_gyroflow_button_and_fits_840px() {
         use fpv_core::mp4_mux::MuxResult;
 
-        let make_result = || PipelineItemResult {
+        let make_result = || {
+            PipelineItemResult {
             source_videos: vec![PathBuf::from(r"H:\飞行测试\o4pro\DJI_0013_D.MP4")],
             mode_tag: "bbl".into(),
             mux: MuxResult {
-                output_path: r"H:\飞行测试\o4pro\output_video\DJI_0013_D_bbl_audio.mp4".into(),
+                output_path:
+                    r"H:\飞行测试\o4pro\output_video\20261227_城市夜景穿楼测试_DJI_20261227162110_0011_D_merged_v02_bbl_audio.mp4"
+                        .into(),
                 overwrote_existing: false,
-                output_size: 1_471_000_000,
-                orig_size: 1_470_000_000,
-                segment_count: 1,
+                output_size: 4_422_352_864,
+                orig_size: 4_403_287_872,
+                segment_count: 2,
                 audio_track_id: Some(4),
-                video_duration_s: 88.3,
+                video_duration_s: 260.8,
             },
             align: None,
             o4_fused: false,
             render_ms: Some(250),
             metrics: None,
+        }
         };
 
-        let render_texts = |gf_exe: Option<PathBuf>| -> Vec<String> {
+        let viewport_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(840.0, 620.0));
+        let render_text_rects = |gf_exe: Option<PathBuf>| -> Vec<(String, Rect)> {
             let ctx = egui::Context::default();
             let mut app = make_test_app();
             app.gyroflow_exe = gf_exe;
             app.job_results = vec![make_result()];
-            let mut texts = Vec::new();
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut items = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(viewport_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
                 let ui_ctx = ui.ctx().clone();
                 egui::CentralPanel::default().show(ui, |ui| {
                     app.render_step3_export(ui, &ui_ctx);
                 });
             });
             for clipped in &out.shapes {
-                collect_shape_texts(&clipped.shape, &mut texts);
+                collect_shape_text_rects(&clipped.shape, &mut items);
             }
             out.textures_delta.clear();
-            texts
+            items
         };
 
         // Hidden when Gyroflow is not detected
-        let texts_hidden = render_texts(None);
+        let items_hidden = render_text_rects(None);
         assert!(
-            texts_hidden.iter().any(|t| t.contains("打开所在文件夹")),
+            items_hidden
+                .iter()
+                .any(|(t, _)| t.contains("打开所在文件夹")),
             "expected reveal folder button"
         );
         assert!(
-            !texts_hidden.iter().any(|t| t.contains("用 Gyroflow 打开")),
-            "Gyroflow button must be hidden when not installed: {texts_hidden:?}"
+            !items_hidden
+                .iter()
+                .any(|(t, _)| t.contains("用 Gyroflow 打开")),
+            "Gyroflow button must be hidden when not installed"
         );
 
-        // Visible when Gyroflow is detected
-        let texts_shown = render_texts(Some(PathBuf::from(r"D:\Gyroflow\Gyroflow.exe")));
+        // Visible when Gyroflow is detected AND fits cleanly within 840px min window width
+        let items_shown = render_text_rects(Some(PathBuf::from(r"D:\Gyroflow\Gyroflow.exe")));
+        let folder_rect = items_shown
+            .iter()
+            .find(|(t, _)| t.contains("打开所在文件夹"))
+            .map(|(_, r)| *r)
+            .expect("expected reveal folder button");
+        let gf_rect = items_shown
+            .iter()
+            .find(|(t, _)| t.contains("用 Gyroflow 打开"))
+            .map(|(_, r)| *r)
+            .expect("expected Gyroflow button");
+
         assert!(
-            texts_shown.iter().any(|t| t.contains("打开所在文件夹")),
-            "expected reveal folder button"
-        );
-        assert!(
-            texts_shown.iter().any(|t| t.contains("用 Gyroflow 打开")),
-            "Gyroflow button must be visible when detected: {texts_shown:?}"
+            gf_rect.right() <= folder_rect.left()
+                && folder_rect.right() <= viewport_rect.right()
+                && gf_rect.left() >= viewport_rect.left(),
+            "action buttons overflowed or overlapped at 840px: gf={gf_rect:?}, folder={folder_rect:?}"
         );
     }
 }

@@ -1760,54 +1760,124 @@ fn apply_fractional_delay_f32(sig: &[f32], delay_samples: f64) -> Vec<f32> {
     out
 }
 
+fn apply_fractional_delay_in_place_f32(buf: &mut [f32], delay_samples: f64) {
+    if delay_samples <= 0.0 || buf.is_empty() {
+        return;
+    }
+    let n = buf.len();
+    let d_int = delay_samples.floor() as usize;
+    let frac = (delay_samples - d_int as f64) as f32;
+    let one_m = 1.0f32 - frac;
+    if d_int >= n {
+        buf.fill(0.0);
+        return;
+    }
+    for i in ((d_int + 1)..n).rev() {
+        buf[i] = buf[i - d_int] * one_m + buf[i - d_int - 1] * frac;
+    }
+    buf[d_int] = buf[0] * one_m;
+    buf[..d_int].fill(0.0);
+}
+
 fn block_fft_filter_stereo_f32(
     left: &[f32],
     right: &[f32],
     ola: &OlaConstants,
     h_gain: &[f32],
 ) -> (Vec<f32>, Vec<f32>) {
-    let filter_one = |src: &[f32]| -> Vec<f32> {
-        let n_samples = src.len();
-        let nfft = ola.nfft;
-        let hop = ola.hop;
-        let pad_l = nfft;
-        let n_frames = (n_samples + pad_l).div_ceil(hop) + 2;
-        let total_len = (n_frames - 1) * hop + nfft;
-        let mut padded = vec![0.0f32; total_len];
-        padded[pad_l..pad_l + n_samples].copy_from_slice(src);
-        let mut out_full = vec![0.0f32; total_len];
+    let n_samples = left.len();
+    if n_samples == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let nfft = ola.nfft;
+    let hop = ola.hop;
+    let pad_l = nfft;
+    let n_frames = (n_samples + pad_l).div_ceil(hop) + 2;
+    let total_len = (n_frames - 1) * hop + nfft;
+    let mut pad_l_buf = vec![0.0f32; total_len];
+    let mut pad_r_buf = vec![0.0f32; total_len];
+    pad_l_buf[pad_l..pad_l + n_samples].copy_from_slice(left);
+    pad_r_buf[pad_l..pad_l + n_samples].copy_from_slice(right);
 
-        let mut frame = vec![0.0f32; nfft];
-        let mut spec = ola.r2c.make_output_vec();
-        let mut recon = ola.c2r.make_output_vec();
-        let mut r2c_scratch = ola.r2c.make_scratch_vec();
-        let mut c2r_scratch = ola.c2r.make_scratch_vec();
+    let chunk_frames = 256usize;
+    let n_chunks = n_frames.div_ceil(chunk_frames);
+    let chunks: Vec<(usize, Vec<f32>, Vec<f32>)> = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let fr0 = c * chunk_frames;
+            let fr1 = (fr0 + chunk_frames).min(n_frames);
+            let local_len = (fr1 - fr0 - 1) * hop + nfft;
+            let mut out_l = vec![0.0f32; local_len];
+            let mut out_r = vec![0.0f32; local_len];
+            let mut frame = vec![0.0f32; nfft];
+            let mut spec = ola.r2c.make_output_vec();
+            let mut recon = ola.c2r.make_output_vec();
+            let mut r2c_scratch = ola.r2c.make_scratch_vec();
+            let mut c2r_scratch = ola.c2r.make_scratch_vec();
 
-        for fr in 0..n_frames {
-            let st = fr * hop;
-            let p_sl = &padded[st..st + nfft];
-            for i in 0..nfft {
-                frame[i] = p_sl[i] * ola.win[i];
+            for fr in fr0..fr1 {
+                let st = fr * hop;
+                let lst = (fr - fr0) * hop;
+                // Left channel
+                let p_l = &pad_l_buf[st..st + nfft];
+                for i in 0..nfft {
+                    frame[i] = p_l[i] * ola.win[i];
+                }
+                ola.r2c
+                    .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
+                    .expect("fft");
+                for (s, &g) in spec.iter_mut().zip(h_gain) {
+                    s.re *= g;
+                    s.im *= g;
+                }
+                ola.c2r
+                    .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                    .expect("ifft");
+                let ol = &mut out_l[lst..lst + nfft];
+                for i in 0..nfft {
+                    ol[i] += recon[i] * ola.win_inv_ola[i];
+                }
+                // Right channel
+                let p_r = &pad_r_buf[st..st + nfft];
+                for i in 0..nfft {
+                    frame[i] = p_r[i] * ola.win[i];
+                }
+                ola.r2c
+                    .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
+                    .expect("fft");
+                for (s, &g) in spec.iter_mut().zip(h_gain) {
+                    s.re *= g;
+                    s.im *= g;
+                }
+                ola.c2r
+                    .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                    .expect("ifft");
+                let or = &mut out_r[lst..lst + nfft];
+                for i in 0..nfft {
+                    or[i] += recon[i] * ola.win_inv_ola[i];
+                }
             }
-            ola.r2c
-                .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
-                .expect("fft");
-            for (s, &g) in spec.iter_mut().zip(h_gain) {
-                s.re *= g;
-                s.im *= g;
-            }
-            ola.c2r
-                .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
-                .expect("ifft");
-            let o_sl = &mut out_full[st..st + nfft];
-            for i in 0..nfft {
-                o_sl[i] += recon[i] * ola.win_inv_ola[i];
+            (fr0 * hop, out_l, out_r)
+        })
+        .collect();
+
+    let mut res_l = vec![0.0f32; n_samples];
+    let mut res_r = vec![0.0f32; n_samples];
+    let g_end_max = pad_l + n_samples;
+    for (g0, cl, cr) in &chunks {
+        let lo = (*g0).max(pad_l);
+        let hi = (g0 + cl.len()).min(g_end_max);
+        if lo < hi {
+            let dst0 = lo - pad_l;
+            let src0 = lo - g0;
+            let len = hi - lo;
+            for k in 0..len {
+                res_l[dst0 + k] += cl[src0 + k];
+                res_r[dst0 + k] += cr[src0 + k];
             }
         }
-        out_full[pad_l..pad_l + n_samples].to_vec()
-    };
-
-    rayon::join(|| filter_one(left), || filter_one(right))
+    }
+    (res_l, res_r)
 }
 
 fn build_body_deharsh_eq(
@@ -1943,14 +2013,7 @@ fn render_single_motor_f32(
         shaft_hz_c[i] = rpm_c[i] / 60.0;
     }
 
-    let mut shaft_hz_s = upsample_ctrl_f32(&shaft_hz_c, n_samples, fs_ctrl, sr);
-    let jitter_s = upsample_ctrl_f32(&jitter_c, n_samples, fs_ctrl, sr);
     let fm_turb = lowrate_bandlimited_noise_f32(&mut rng, n_samples, sr, 8.0, 95.0, -1.6);
-    for i in 0..n_samples {
-        shaft_hz_s[i] *= 1.0 + fm_turb[i] * jitter_s[i];
-    }
-    drop(jitter_s);
-    drop(fm_turb);
 
     let two_pi = 2.0 * PI;
     let two_pi_over_sr = two_pi / f64::from(sr);
@@ -1962,7 +2025,8 @@ fn render_single_motor_f32(
     let ph_w3 = rng.uniform_range(0.0, two_pi);
     let off2_base = rng.uniform_range(0.0, two_pi);
     let off3_base = rng.uniform_range(0.0, two_pi);
-    // Evaluate slow LFO (0.35-1.35 Hz) trig at 250 Hz control rate and linearly upsample
+    // Evaluate slow LFO (0.35-1.35 Hz) trig at 250 Hz control rate; interpolate on-the-fly in
+    // registers per control segment to avoid allocating 12 full-length 48 kHz vectors per motor.
     let mut cd2_c = Vec::with_capacity(n_ctrl);
     let mut sd2_c = Vec::with_capacity(n_ctrl);
     let mut cd3_c = Vec::with_capacity(n_ctrl);
@@ -1988,46 +2052,70 @@ fn render_single_motor_f32(
         cd5_c.push(c5);
         sd5_c.push(s5);
     }
-    let cd2_s = upsample_ctrl_f32(&cd2_c, n_samples, fs_ctrl, sr);
-    let sd2_s = upsample_ctrl_f32(&sd2_c, n_samples, fs_ctrl, sr);
-    let cd3_s = upsample_ctrl_f32(&cd3_c, n_samples, fs_ctrl, sr);
-    let sd3_s = upsample_ctrl_f32(&sd3_c, n_samples, fs_ctrl, sr);
-    let cd4_s = upsample_ctrl_f32(&cd4_c, n_samples, fs_ctrl, sr);
-    let sd4_s = upsample_ctrl_f32(&sd4_c, n_samples, fs_ctrl, sr);
-    let cd5_s = upsample_ctrl_f32(&cd5_c, n_samples, fs_ctrl, sr);
-    let sd5_s = upsample_ctrl_f32(&sd5_c, n_samples, fs_ctrl, sr);
 
-    let load_s = upsample_ctrl_f32(m_ctrl, n_samples, fs_ctrl, sr);
-    let core_env_s = upsample_ctrl_f32(&core_env_c, n_samples, fs_ctrl, sr);
-    let am_depth_s = upsample_ctrl_f32(&am_depth_c, n_samples, fs_ctrl, sr);
     let am_turb = lowrate_bandlimited_noise_f32(&mut rng, n_samples, sr, 6.0, 80.0, -1.6);
 
     let crisp_scale = (0.35 + 0.85 * crisp) as f32;
     let is_three_blade = (blades - 3.0).abs() < 1e-6;
+    let (g_l, g_r) = pan_gains;
+    let pmg_l = pulse_mix_gain * g_l;
+    let pmg_r = pulse_mix_gain * g_r;
     let mut chop = vec![0.0f32; n_samples];
-    let mut sig = vec![0.0f32; n_samples];
+    let mut mix_l = vec![0.0f32; n_samples];
+    let mut mix_r = vec![0.0f32; n_samples];
     let mut ph_acc = phi0;
     let (w0, w1, w2, w3, w4, w5) = (pw_w[0], pw_w[1], pw_w[2], pw_w[3], pw_w[4], pw_w[5]);
 
-    for i in 0..n_samples {
-        ph_acc += f64::from(shaft_hz_s[i]) * two_pi_over_sr;
-        if ph_acc >= two_pi {
-            ph_acc -= two_pi * (ph_acc / two_pi).floor();
+    let ratio_f = f64::from(sr) / fs_ctrl;
+    let ratio = ratio_f.round() as usize;
+    let exact_ratio = n_ctrl > 1 && ratio >= 2 && (ratio_f - ratio as f64).abs() < 1e-6;
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn synth_pulse_sample(
+        ph_acc: &mut f64,
+        two_pi: f64,
+        two_pi_over_sr: f64,
+        is_three_blade: bool,
+        blades: f64,
+        shaft_hz: f32,
+        load_v: f32,
+        core_env_v: f32,
+        am_depth_v: f32,
+        am_turb_v: f32,
+        cd2: f32,
+        sd2: f32,
+        cd3: f32,
+        sd3: f32,
+        cd4: f32,
+        sd4: f32,
+        cd5: f32,
+        sd5: f32,
+        crisp_scale: f32,
+        w0: f32,
+        w1: f32,
+        w2: f32,
+        w3: f32,
+        w4: f32,
+        w5: f32,
+    ) -> (f32, f32) {
+        *ph_acc += f64::from(shaft_hz) * two_pi_over_sr;
+        if *ph_acc >= two_pi {
+            *ph_acc -= two_pi * (*ph_acc / two_pi).floor();
         }
-        let ph_sh = ph_acc as f32;
-        // Exact Chebyshev harmonic recurrence: 1 sin_cos() instead of 7 trig calls!
+        let ph_sh = *ph_acc as f32;
         let (s_sh, s1, c1) = if is_three_blade {
             let (ss, cs) = ph_sh.sin_cos();
             let sb = ss * (3.0 - 4.0 * ss * ss);
             let cb = cs * (4.0 * cs * cs - 3.0);
             (ss, sb, cb)
         } else {
-            let ph_bp = ((ph_acc * blades) % two_pi) as f32;
+            let ph_bp = ((*ph_acc * blades) % two_pi) as f32;
             let (sb, cb) = ph_bp.sin_cos();
             (ph_sh.sin(), sb, cb)
         };
         let c_bp = 0.5 + 0.5 * c1;
-        chop[i] = c_bp * c_bp;
+        let ch = c_bp * c_bp;
 
         let s2 = 2.0 * s1 * c1;
         let c2 = 2.0 * c1 * c1 - 1.0;
@@ -2038,43 +2126,195 @@ fn render_single_motor_f32(
         let s5 = s4 * c1 + c4 * s1;
         let c5 = c4 * c1 - s4 * s1;
 
-        let hi_mul = (0.45 + 0.55 * load_s[i]) * crisp_scale;
+        let hi_mul = (0.45 + 0.55 * load_v) * crisp_scale;
         let s = w0 * s_sh
             + w1 * s1
-            + (w2 * (s2 * cd2_s[i] + c2 * sd2_s[i])
-                + w3 * (s3 * cd3_s[i] + c3 * sd3_s[i])
-                + w4 * (s4 * cd4_s[i] + c4 * sd4_s[i])
-                + w5 * (s5 * cd5_s[i] + c5 * sd5_s[i]))
+            + (w2 * (s2 * cd2 + c2 * sd2)
+                + w3 * (s3 * cd3 + c3 * sd3)
+                + w4 * (s4 * cd4 + c4 * sd4)
+                + w5 * (s5 * cd5 + c5 * sd5))
                 * hi_mul;
-        let am = (1.0 + am_turb[i] * am_depth_s[i]).clamp(0.45, 1.60);
-        sig[i] = s * core_env_s[i] * am * pulse_mix_gain;
+        let am = (1.0 + am_turb_v * am_depth_v).clamp(0.45, 1.60);
+        (ch, s * core_env_v * am)
     }
-    drop(shaft_hz_s);
-    drop(cd2_s);
-    drop(sd2_s);
-    drop(cd3_s);
-    drop(sd3_s);
-    drop(cd4_s);
-    drop(sd4_s);
-    drop(cd5_s);
-    drop(sd5_s);
-    drop(load_s);
-    drop(core_env_s);
-    drop(am_depth_s);
+
+    if exact_ratio {
+        let inv_r = 1.0f32 / ratio as f32;
+        let n_segs = (n_ctrl - 1).min(n_samples.div_ceil(ratio));
+        for seg in 0..n_segs {
+            let sh0 = shaft_hz_c[seg] as f32;
+            let dsh = (shaft_hz_c[seg + 1] as f32 - sh0) * inv_r;
+            let j0 = jitter_c[seg] as f32;
+            let dj = (jitter_c[seg + 1] as f32 - j0) * inv_r;
+            let ld0 = m_ctrl[seg] as f32;
+            let dld = (m_ctrl[seg + 1] as f32 - ld0) * inv_r;
+            let ce0 = core_env_c[seg] as f32;
+            let dce = (core_env_c[seg + 1] as f32 - ce0) * inv_r;
+            let ad0 = am_depth_c[seg] as f32;
+            let dad = (am_depth_c[seg + 1] as f32 - ad0) * inv_r;
+            let c20 = cd2_c[seg] as f32;
+            let dc2 = (cd2_c[seg + 1] as f32 - c20) * inv_r;
+            let s20 = sd2_c[seg] as f32;
+            let ds2 = (sd2_c[seg + 1] as f32 - s20) * inv_r;
+            let c30 = cd3_c[seg] as f32;
+            let dc3 = (cd3_c[seg + 1] as f32 - c30) * inv_r;
+            let s30 = sd3_c[seg] as f32;
+            let ds3 = (sd3_c[seg + 1] as f32 - s30) * inv_r;
+            let c40 = cd4_c[seg] as f32;
+            let dc4 = (cd4_c[seg + 1] as f32 - c40) * inv_r;
+            let s40 = sd4_c[seg] as f32;
+            let ds4 = (sd4_c[seg + 1] as f32 - s40) * inv_r;
+            let c50 = cd5_c[seg] as f32;
+            let dc5 = (cd5_c[seg + 1] as f32 - c50) * inv_r;
+            let s50 = sd5_c[seg] as f32;
+            let ds5 = (sd5_c[seg + 1] as f32 - s50) * inv_r;
+
+            let o0 = seg * ratio;
+            let o1 = (o0 + ratio).min(n_samples);
+            for k in 0..(o1 - o0) {
+                let i = o0 + k;
+                let kf = k as f32;
+                let sh = (sh0 + dsh * kf) * (1.0 + fm_turb[i] * (j0 + dj * kf));
+                let (ch, v) = synth_pulse_sample(
+                    &mut ph_acc,
+                    two_pi,
+                    two_pi_over_sr,
+                    is_three_blade,
+                    blades,
+                    sh,
+                    ld0 + dld * kf,
+                    ce0 + dce * kf,
+                    ad0 + dad * kf,
+                    am_turb[i],
+                    c20 + dc2 * kf,
+                    s20 + ds2 * kf,
+                    c30 + dc3 * kf,
+                    s30 + ds3 * kf,
+                    c40 + dc4 * kf,
+                    s40 + ds4 * kf,
+                    c50 + dc5 * kf,
+                    s50 + ds5 * kf,
+                    crisp_scale,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    w4,
+                    w5,
+                );
+                chop[i] = ch;
+                mix_l[i] = v * pmg_l;
+                mix_r[i] = v * pmg_r;
+            }
+        }
+        let filled = n_segs * ratio;
+        if filled < n_samples {
+            let idx = n_segs.min(n_ctrl - 1);
+            let sh0 = shaft_hz_c[idx] as f32;
+            let j0 = jitter_c[idx] as f32;
+            let ld0 = m_ctrl[idx] as f32;
+            let ce0 = core_env_c[idx] as f32;
+            let ad0 = am_depth_c[idx] as f32;
+            let c20 = cd2_c[idx] as f32;
+            let s20 = sd2_c[idx] as f32;
+            let c30 = cd3_c[idx] as f32;
+            let s30 = sd3_c[idx] as f32;
+            let c40 = cd4_c[idx] as f32;
+            let s40 = sd4_c[idx] as f32;
+            let c50 = cd5_c[idx] as f32;
+            let s50 = sd5_c[idx] as f32;
+            for i in filled..n_samples {
+                let sh = sh0 * (1.0 + fm_turb[i] * j0);
+                let (ch, v) = synth_pulse_sample(
+                    &mut ph_acc,
+                    two_pi,
+                    two_pi_over_sr,
+                    is_three_blade,
+                    blades,
+                    sh,
+                    ld0,
+                    ce0,
+                    ad0,
+                    am_turb[i],
+                    c20,
+                    s20,
+                    c30,
+                    s30,
+                    c40,
+                    s40,
+                    c50,
+                    s50,
+                    crisp_scale,
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    w4,
+                    w5,
+                );
+                chop[i] = ch;
+                mix_l[i] = v * pmg_l;
+                mix_r[i] = v * pmg_r;
+            }
+        }
+    } else {
+        let step = fs_ctrl / f64::from(sr);
+        let max_idx = n_ctrl.saturating_sub(1);
+        #[inline(always)]
+        fn lerp_arr(a: &[f64], i0: usize, i1: usize, frac: f32) -> f32 {
+            let v0 = a[i0] as f32;
+            v0 + (a[i1] as f32 - v0) * frac
+        }
+        for i in 0..n_samples {
+            let pos = (i as f64 * step).clamp(0.0, max_idx as f64);
+            let i0 = pos as usize;
+            let i1 = (i0 + 1).min(max_idx);
+            let frac = (pos - i0 as f64) as f32;
+            let sh = lerp_arr(&shaft_hz_c, i0, i1, frac)
+                * (1.0 + fm_turb[i] * lerp_arr(&jitter_c, i0, i1, frac));
+            let (ch, v) = synth_pulse_sample(
+                &mut ph_acc,
+                two_pi,
+                two_pi_over_sr,
+                is_three_blade,
+                blades,
+                sh,
+                lerp_arr(m_ctrl, i0, i1, frac),
+                lerp_arr(&core_env_c, i0, i1, frac),
+                lerp_arr(&am_depth_c, i0, i1, frac),
+                am_turb[i],
+                lerp_arr(&cd2_c, i0, i1, frac),
+                lerp_arr(&sd2_c, i0, i1, frac),
+                lerp_arr(&cd3_c, i0, i1, frac),
+                lerp_arr(&sd3_c, i0, i1, frac),
+                lerp_arr(&cd4_c, i0, i1, frac),
+                lerp_arr(&sd4_c, i0, i1, frac),
+                lerp_arr(&cd5_c, i0, i1, frac),
+                lerp_arr(&sd5_c, i0, i1, frac),
+                crisp_scale,
+                w0,
+                w1,
+                w2,
+                w3,
+                w4,
+                w5,
+            );
+            chop[i] = ch;
+            mix_l[i] = v * pmg_l;
+            mix_r[i] = v * pmg_r;
+        }
+    }
+    drop(fm_turb);
     drop(am_turb);
 
-    let (g_l, g_r) = pan_gains;
     let itd = motor_pan.abs() * 10.0;
-    let mut mix_l: Vec<f32> = sig.iter().map(|&v| v * g_l).collect();
-    let mut mix_r: Vec<f32> = sig.iter().map(|&v| v * g_r).collect();
-    drop(sig);
     if motor_pan >= 0.0 {
-        mix_l = apply_fractional_delay_f32(&mix_l, itd);
+        apply_fractional_delay_in_place_f32(&mut mix_l, itd);
     } else {
-        mix_r = apply_fractional_delay_f32(&mix_r, itd);
+        apply_fractional_delay_in_place_f32(&mut mix_r, itd);
     }
 
-    // --- Layer 1A: Cyclostationary Aero-Resonant Comb ---
+    // --- Layer 1A: Cyclostationary Aero-Resonant Comb (parallel deterministic OLA + exact Gaussian recurrence) ---
     let mut exc_pad = vec![0.0f32; total_len];
     for i in 0..n_samples {
         exc_pad[pad_l + i] = rng.next_gauss_f32() * (0.58 + 0.62 * chop[i]);
@@ -2086,82 +2326,124 @@ fn render_single_motor_f32(
         .iter()
         .map(|&f| f / (f * f + 85.0 * 85.0).sqrt())
         .collect();
-    let q_denom = q_eff * GAUSS_Q_FACTOR as f32;
-    let pw_bw_mul = (0.45 * pw_strength) as f32;
-
-    let mut frame_buf = vec![0.0f32; nfft];
-    let mut spec = ola.r2c.make_output_vec();
-    let mut recon = ola.c2r.make_output_vec();
-    let mut r2c_scratch = ola.r2c.make_scratch_vec();
-    let mut c2r_scratch = ola.c2r.make_scratch_vec();
-    let mut h_comb = vec![0.0f32; n_bins];
-    let mut m_out = vec![0.0f32; total_len];
+    let q_denom = f64::from(q_eff) * GAUSS_Q_FACTOR;
+    let pw_bw_mul = 0.45 * pw_strength;
     let inv_nfft = 1.0f32 / nfft as f32;
-    let df = ola.freqs[1];
-    let inv_df = 1.0f32 / df;
+    let df64 = f64::from(ola.freqs[1]);
+    let inv_df64 = 1.0 / df64;
 
-    for fr in 0..n_frames {
-        let st = fr * hop;
-        let e_sl = &exc_pad[st..st + nfft];
-        for i in 0..nfft {
-            frame_buf[i] = e_sl[i] * ola.win[i];
-        }
-        ola.r2c
-            .process_with_scratch(&mut frame_buf, &mut spec, &mut r2c_scratch)
-            .expect("fft");
+    let chunk_frames = 512usize;
+    let n_chunks = n_frames.div_ceil(chunk_frames);
+    let comb_chunks: Vec<(usize, Vec<f32>)> = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let fr0 = c * chunk_frames;
+            let fr1 = (fr0 + chunk_frames).min(n_frames);
+            let local_len = (fr1 - fr0 - 1) * hop + nfft;
+            let mut local_out = vec![0.0f32; local_len];
+            let mut frame_buf = vec![0.0f32; nfft];
+            let mut spec = ola.r2c.make_output_vec();
+            let mut recon = ola.c2r.make_output_vec();
+            let mut r2c_scratch = ola.r2c.make_scratch_vec();
+            let mut c2r_scratch = ola.c2r.make_scratch_vec();
+            let mut h_comb = vec![0.0f32; n_bins];
 
-        let bpf = f_bpf_m[fr].max(110.0);
-        let amp = f_amp_m[fr];
-        let bw_scale = (1.0 + pw_bw_mul * f_pw_frames[fr]) / q_denom;
+            for fr in fr0..fr1 {
+                let st = fr * hop;
+                let lst = (fr - fr0) * hop;
+                let e_sl = &exc_pad[st..st + nfft];
+                for i in 0..nfft {
+                    frame_buf[i] = e_sl[i] * ola.win[i];
+                }
+                ola.r2c
+                    .process_with_scratch(&mut frame_buf, &mut spec, &mut r2c_scratch)
+                    .expect("fft");
 
-        h_comb.fill(0.0);
-        let mut max_hi_bin = 1usize;
-        for h_idx in 0..7 {
-            let fc = bpf * harm_muls[h_idx];
-            let sigma = (fc * bw_scale).max(18.0);
-            let inv_sig = 1.0 / sigma;
-            let neg_half_inv_s2 = -0.5 * inv_sig * inv_sig;
-            let norm_h = eff_comb_w[h_idx] * (65.0 * inv_sig).sqrt();
-            // Sparse band evaluation: Gaussian < 1e-6 beyond ±5.5*sigma
-            let f_lo_bin = (((fc - 5.5 * sigma).max(0.0)) * inv_df).floor() as usize;
-            let f_hi_bin = (((fc + 5.5 * sigma) * inv_df).ceil() as usize).min(n_bins - 1);
-            if f_hi_bin > max_hi_bin {
-                max_hi_bin = f_hi_bin;
+                let bpf64 = f64::from(f_bpf_m[fr].max(110.0));
+                let amp = f_amp_m[fr];
+                let bw_scale = (1.0 + pw_bw_mul * f64::from(f_pw_frames[fr])) / q_denom;
+
+                h_comb.fill(0.0);
+                let mut max_hi_bin = 1usize;
+                for h_idx in 0..7 {
+                    let fc64 = bpf64 * f64::from(harm_muls[h_idx]);
+                    let sigma64 = (fc64 * bw_scale).max(18.0);
+                    let inv_sig = 1.0 / sigma64;
+                    let a = 0.5 * inv_sig * inv_sig;
+                    let norm_h = f64::from(eff_comb_w[h_idx]) * (65.0 * inv_sig).sqrt();
+                    let f_lo_bin = (((fc64 - 5.5 * sigma64).max(0.0)) * inv_df64).floor() as usize;
+                    let f_hi_bin =
+                        (((fc64 + 5.5 * sigma64) * inv_df64).ceil() as usize).min(n_bins - 1);
+                    if f_hi_bin > max_hi_bin {
+                        max_hi_bin = f_hi_bin;
+                    }
+                    if f_lo_bin <= f_hi_bin {
+                        // Exact peak-centered geometric Gaussian recurrence in f64 (3 exp vs ~200 exp/harmonic)
+                        let k0 = ((fc64 * inv_df64).round() as usize).clamp(f_lo_bin, f_hi_bin);
+                        let d0 = k0 as f64 * df64 - fc64;
+                        let g_peak = norm_h * (-a * d0 * d0).exp();
+                        let q = (-2.0 * a * df64 * df64).exp();
+                        let r_fwd = (-a * (2.0 * d0 * df64 + df64 * df64)).exp();
+                        let mut g = g_peak;
+                        let mut r = r_fwd;
+                        for hc_slot in &mut h_comb[k0..=f_hi_bin] {
+                            *hc_slot += g as f32;
+                            g *= r;
+                            r *= q;
+                        }
+                        if k0 > f_lo_bin {
+                            let r_back = q / r_fwd;
+                            let mut gb = g_peak * r_back;
+                            let mut rb = r_back * q;
+                            for hc_slot in h_comb[f_lo_bin..k0].iter_mut().rev() {
+                                *hc_slot += gb as f32;
+                                gb *= rb;
+                                rb *= q;
+                            }
+                        }
+                    }
+                }
+
+                spec[0].re = 0.0;
+                spec[0].im = 0.0;
+                let amp_n = amp * inv_nfft;
+                for k in 1..=max_hi_bin {
+                    let g = h_comb[k] * sub_rolloff[k] * amp_n;
+                    spec[k].re *= g;
+                    spec[k].im *= g;
+                }
+                for s in &mut spec[(max_hi_bin + 1)..n_bins] {
+                    s.re = 0.0;
+                    s.im = 0.0;
+                }
+                ola.c2r
+                    .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                    .expect("ifft");
+                let o_sl = &mut local_out[lst..lst + nfft];
+                for i in 0..nfft {
+                    o_sl[i] += recon[i] * ola.win[i];
+                }
             }
-            for k in f_lo_bin..=f_hi_bin {
-                let d = ola.freqs[k] - fc;
-                h_comb[k] += norm_h * (d * d * neg_half_inv_s2).exp();
-            }
-        }
-
-        spec[0].re = 0.0;
-        spec[0].im = 0.0;
-        let amp_n = amp * inv_nfft;
-        for k in 1..=max_hi_bin {
-            let g = h_comb[k] * sub_rolloff[k] * amp_n;
-            spec[k].re *= g;
-            spec[k].im *= g;
-        }
-        for s in &mut spec[(max_hi_bin + 1)..n_bins] {
-            s.re = 0.0;
-            s.im = 0.0;
-        }
-        ola.c2r
-            .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
-            .expect("ifft");
-        let o_sl = &mut m_out[st..st + nfft];
-        for i in 0..nfft {
-            o_sl[i] += recon[i] * ola.win[i];
-        }
-    }
+            (fr0 * hop, local_out)
+        })
+        .collect();
 
     let comb_scale_l = (0.54f32 / ola.ola_norm) * g_l;
     let comb_scale_r = (0.54f32 / ola.ola_norm) * g_r;
-    let slice = &m_out[pad_l..pad_l + n_samples];
-    for i in 0..n_samples {
-        let v = slice[i];
-        mix_l[i] += v * comb_scale_l;
-        mix_r[i] += v * comb_scale_r;
+    let g_end_max = pad_l + n_samples;
+    for (g0, local) in &comb_chunks {
+        let lo = (*g0).max(pad_l);
+        let hi = (g0 + local.len()).min(g_end_max);
+        if lo < hi {
+            let dst0 = lo - pad_l;
+            let src0 = lo - g0;
+            let len = hi - lo;
+            for k in 0..len {
+                let v = local[src0 + k];
+                mix_l[dst0 + k] += v * comb_scale_l;
+                mix_r[dst0 + k] += v * comb_scale_r;
+            }
+        }
     }
 
     MotorRenderOut {
@@ -2248,59 +2530,120 @@ fn add_ola_accents_f32(
         const INV_W1_2: f32 = -0.5 / (0.62 * 0.62);
         const INV_W2_2: f32 = -0.5 / (0.68 * 0.68);
 
-        let render_air_ch = |src: &[f32]| -> Vec<f32> {
-            let mut frame = vec![0.0f32; nfft];
-            let mut spec = ola.r2c.make_output_vec();
-            let mut recon = ola.c2r.make_output_vec();
-            let mut r2c_scratch = ola.r2c.make_scratch_vec();
-            let mut c2r_scratch = ola.c2r.make_scratch_vec();
-            let mut out = vec![0.0f32; total_len];
-            for fr in 0..n_frames {
-                let st = fr * hop;
-                let s_sl = &src[st..st + nfft];
-                for i in 0..nfft {
-                    frame[i] = s_sl[i] * ola.win[i];
+        let chunk_frames = 256usize;
+        let n_chunks = n_frames.div_ceil(chunk_frames);
+        let air_chunks: Vec<(usize, Vec<f32>, Vec<f32>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let fr0 = c * chunk_frames;
+                let fr1 = (fr0 + chunk_frames).min(n_frames);
+                let local_len = (fr1 - fr0 - 1) * hop + nfft;
+                let mut out_l = vec![0.0f32; local_len];
+                let mut out_r = vec![0.0f32; local_len];
+                let mut frame = vec![0.0f32; nfft];
+                let mut spec = ola.r2c.make_output_vec();
+                let mut recon = ola.c2r.make_output_vec();
+                let mut r2c_scratch = ola.r2c.make_scratch_vec();
+                let mut c2r_scratch = ola.c2r.make_scratch_vec();
+                let mut h_air = vec![0.0f32; n_bins];
+
+                for fr in fr0..fr1 {
+                    let st = fr * hop;
+                    let lst = (fr - fr0) * hop;
+                    let bpf = f_bpf_avg[fr].max(140.0);
+                    let spd = f_air[fr].max(0.0).powf(1.45);
+                    let c1 = (bpf * center_mul).clamp(1200.0, 5400.0).log2();
+                    let c2 = (bpf * 5.4).clamp(2800.0, 9500.0).log2();
+                    let a1 = (0.24 + 1.15 * spd) * air_knob_f;
+                    let a2 = (0.10 + 0.52 * spd) * air_knob_f;
+                    // Compute shared stereo air transfer function ONCE per frame for both L & R
+                    for k in k_lo..=k_hi {
+                        let lf = ola.log_f[k];
+                        let d1 = lf - c1;
+                        let d2 = lf - c2;
+                        let g1 = a1 * (d1 * d1 * INV_W1_2).exp();
+                        let g2 = a2 * (d2 * d2 * INV_W2_2).exp();
+                        h_air[k] = (g1 + g2) * h_edges[k];
+                    }
+
+                    // Left channel
+                    let sl = &src_l[st..st + nfft];
+                    for i in 0..nfft {
+                        frame[i] = sl[i] * ola.win[i];
+                    }
+                    ola.r2c
+                        .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
+                        .expect("fft");
+                    for s in &mut spec[..k_lo.min(n_bins)] {
+                        s.re = 0.0;
+                        s.im = 0.0;
+                    }
+                    for k in k_lo..=k_hi {
+                        let h = h_air[k];
+                        spec[k].re *= h;
+                        spec[k].im *= h;
+                    }
+                    for s in &mut spec[(k_hi + 1).min(n_bins)..n_bins] {
+                        s.re = 0.0;
+                        s.im = 0.0;
+                    }
+                    ola.c2r
+                        .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                        .expect("ifft");
+                    let ol = &mut out_l[lst..lst + nfft];
+                    for i in 0..nfft {
+                        ol[i] += recon[i] * ola.win_inv_ola[i];
+                    }
+
+                    // Right channel
+                    let sr_sl = &src_r[st..st + nfft];
+                    for i in 0..nfft {
+                        frame[i] = sr_sl[i] * ola.win[i];
+                    }
+                    ola.r2c
+                        .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
+                        .expect("fft");
+                    for s in &mut spec[..k_lo.min(n_bins)] {
+                        s.re = 0.0;
+                        s.im = 0.0;
+                    }
+                    for k in k_lo..=k_hi {
+                        let h = h_air[k];
+                        spec[k].re *= h;
+                        spec[k].im *= h;
+                    }
+                    for s in &mut spec[(k_hi + 1).min(n_bins)..n_bins] {
+                        s.re = 0.0;
+                        s.im = 0.0;
+                    }
+                    ola.c2r
+                        .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                        .expect("ifft");
+                    let or = &mut out_r[lst..lst + nfft];
+                    for i in 0..nfft {
+                        or[i] += recon[i] * ola.win_inv_ola[i];
+                    }
                 }
-                ola.r2c
-                    .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
-                    .expect("fft");
-                let bpf = f_bpf_avg[fr].max(140.0);
-                let spd = f_air[fr].max(0.0).powf(1.45);
-                let c1 = (bpf * center_mul).clamp(1200.0, 5400.0).log2();
-                let c2 = (bpf * 5.4).clamp(2800.0, 9500.0).log2();
-                let a1 = (0.24 + 1.15 * spd) * air_knob_f;
-                let a2 = (0.10 + 0.52 * spd) * air_knob_f;
-                for s in &mut spec[..k_lo.min(n_bins)] {
-                    s.re = 0.0;
-                    s.im = 0.0;
-                }
-                for k in k_lo..=k_hi {
-                    let lf = ola.log_f[k];
-                    let d1 = lf - c1;
-                    let d2 = lf - c2;
-                    let g1 = a1 * (d1 * d1 * INV_W1_2).exp();
-                    let g2 = a2 * (d2 * d2 * INV_W2_2).exp();
-                    let h = (g1 + g2) * h_edges[k];
-                    spec[k].re *= h;
-                    spec[k].im *= h;
-                }
-                for s in &mut spec[(k_hi + 1).min(n_bins)..n_bins] {
-                    s.re = 0.0;
-                    s.im = 0.0;
-                }
-                ola.c2r
-                    .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
-                    .expect("ifft");
-                let o_sl = &mut out[st..st + nfft];
-                for i in 0..nfft {
-                    o_sl[i] += recon[i] * ola.win_inv_ola[i];
+                (fr0 * hop, out_l, out_r)
+            })
+            .collect();
+
+        let mut air_l = vec![0.0f32; n_samples];
+        let mut air_r = vec![0.0f32; n_samples];
+        let g_end_max = pad_l + n_samples;
+        for (g0, cl, cr) in &air_chunks {
+            let lo = (*g0).max(pad_l);
+            let hi = (g0 + cl.len()).min(g_end_max);
+            if lo < hi {
+                let dst0 = lo - pad_l;
+                let src0 = lo - g0;
+                let len = hi - lo;
+                for k in 0..len {
+                    air_l[dst0 + k] += cl[src0 + k];
+                    air_r[dst0 + k] += cr[src0 + k];
                 }
             }
-            out[pad_l..pad_l + n_samples].to_vec()
-        };
-
-        let (mut air_l, mut air_r) =
-            rayon::join(|| render_air_ch(&src_l), || render_air_ch(&src_r));
+        }
         let load_s = upsample_ctrl_f32(load_ctrl, n_samples, fs_ctrl, sr);
         for i in 0..n_samples {
             let env = (0.03 + 0.97 * load_s[i].max(0.0).powf(1.30))
@@ -2352,46 +2695,101 @@ fn add_ola_accents_f32(
         let pw_gain = (0.55 * pw_strength) as f32;
         let punch_gain = ((0.12 + 0.18 * body_knob) * pw_strength) as f32;
 
-        let render_pw_ch = |src: &[f32]| -> Vec<f32> {
-            let mut frame = vec![0.0f32; nfft];
-            let mut spec = ola.r2c.make_output_vec();
-            let mut recon = ola.c2r.make_output_vec();
-            let mut r2c_scratch = ola.r2c.make_scratch_vec();
-            let mut c2r_scratch = ola.c2r.make_scratch_vec();
-            let mut out = vec![0.0f32; total_len];
-            for fr in 0..n_frames {
-                let g1 = f_pw[fr] * pw_gain;
-                let g2 = f_punch[fr] * punch_gain;
-                if g1 <= 1e-6 && g2 <= 1e-6 {
-                    continue;
+        let chunk_frames = 256usize;
+        let n_chunks = n_frames.div_ceil(chunk_frames);
+        let pw_chunks: Vec<(usize, Vec<f32>, Vec<f32>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let fr0 = c * chunk_frames;
+                let fr1 = (fr0 + chunk_frames).min(n_frames);
+                let local_len = (fr1 - fr0 - 1) * hop + nfft;
+                let mut out_l = vec![0.0f32; local_len];
+                let mut out_r = vec![0.0f32; local_len];
+                let mut frame = vec![0.0f32; nfft];
+                let mut spec = ola.r2c.make_output_vec();
+                let mut recon = ola.c2r.make_output_vec();
+                let mut r2c_scratch = ola.r2c.make_scratch_vec();
+                let mut c2r_scratch = ola.c2r.make_scratch_vec();
+                let mut h_mix = vec![0.0f32; n_bins];
+
+                for fr in fr0..fr1 {
+                    let g1 = f_pw[fr] * pw_gain;
+                    let g2 = f_punch[fr] * punch_gain;
+                    if g1 <= 1e-6 && g2 <= 1e-6 {
+                        continue;
+                    }
+                    let st = fr * hop;
+                    let lst = (fr - fr0) * hop;
+                    for k in 1..n_bins {
+                        h_mix[k] = g1 * h_pw[k] + g2 * h_punch[k];
+                    }
+
+                    // Left channel
+                    let sl = &src_l[st..st + nfft];
+                    for i in 0..nfft {
+                        frame[i] = sl[i] * ola.win[i];
+                    }
+                    ola.r2c
+                        .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
+                        .expect("fft");
+                    spec[0].re = 0.0;
+                    spec[0].im = 0.0;
+                    for k in 1..n_bins {
+                        let h = h_mix[k];
+                        spec[k].re *= h;
+                        spec[k].im *= h;
+                    }
+                    ola.c2r
+                        .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                        .expect("ifft");
+                    let ol = &mut out_l[lst..lst + nfft];
+                    for i in 0..nfft {
+                        ol[i] += recon[i] * ola.win_inv_ola[i];
+                    }
+
+                    // Right channel
+                    let sr_sl = &src_r[st..st + nfft];
+                    for i in 0..nfft {
+                        frame[i] = sr_sl[i] * ola.win[i];
+                    }
+                    ola.r2c
+                        .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
+                        .expect("fft");
+                    spec[0].re = 0.0;
+                    spec[0].im = 0.0;
+                    for k in 1..n_bins {
+                        let h = h_mix[k];
+                        spec[k].re *= h;
+                        spec[k].im *= h;
+                    }
+                    ola.c2r
+                        .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
+                        .expect("ifft");
+                    let or = &mut out_r[lst..lst + nfft];
+                    for i in 0..nfft {
+                        or[i] += recon[i] * ola.win_inv_ola[i];
+                    }
                 }
-                let st = fr * hop;
-                let s_sl = &src[st..st + nfft];
-                for i in 0..nfft {
-                    frame[i] = s_sl[i] * ola.win[i];
-                }
-                ola.r2c
-                    .process_with_scratch(&mut frame, &mut spec, &mut r2c_scratch)
-                    .expect("fft");
-                spec[0].re = 0.0;
-                spec[0].im = 0.0;
-                for k in 1..n_bins {
-                    let h = g1 * h_pw[k] + g2 * h_punch[k];
-                    spec[k].re *= h;
-                    spec[k].im *= h;
-                }
-                ola.c2r
-                    .process_with_scratch(&mut spec, &mut recon, &mut c2r_scratch)
-                    .expect("ifft");
-                let o_sl = &mut out[st..st + nfft];
-                for i in 0..nfft {
-                    o_sl[i] += recon[i] * ola.win_inv_ola[i];
+                (fr0 * hop, out_l, out_r)
+            })
+            .collect();
+
+        let mut pw_l = vec![0.0f32; n_samples];
+        let mut pw_r = vec![0.0f32; n_samples];
+        let g_end_max = pad_l + n_samples;
+        for (g0, cl, cr) in &pw_chunks {
+            let lo = (*g0).max(pad_l);
+            let hi = (g0 + cl.len()).min(g_end_max);
+            if lo < hi {
+                let dst0 = lo - pad_l;
+                let src0 = lo - g0;
+                let len = hi - lo;
+                for k in 0..len {
+                    pw_l[dst0 + k] += cl[src0 + k];
+                    pw_r[dst0 + k] += cr[src0 + k];
                 }
             }
-            out[pad_l..pad_l + n_samples].to_vec()
-        };
-
-        let (mut pw_l, mut pw_r) = rayon::join(|| render_pw_ch(&src_l), || render_pw_ch(&src_r));
+        }
         let flut_l = lowrate_bandlimited_noise_f32(&mut pw_rng, n_samples, sr, 26.0, 74.0, -1.0);
         let flut_r = lowrate_bandlimited_noise_f32(&mut pw_rng, n_samples, sr, 24.0, 70.0, -1.0);
         for i in 0..n_samples {
@@ -2697,13 +3095,13 @@ fn cinematic_master_chain_f32(
     let (mut l_buf, mut r_buf) = rayon::join(
         || {
             left_in
-                .iter()
+                .par_iter()
                 .map(|&v| (drive * (v * pre_gain)).tanh() * inv_tanh_d)
                 .collect::<Vec<f32>>()
         },
         || {
             right_in
-                .iter()
+                .par_iter()
                 .map(|&v| (drive * (v * pre_gain)).tanh() * inv_tanh_d)
                 .collect::<Vec<f32>>()
         },

@@ -3,8 +3,7 @@
 //! Eliminates external `Gyroflow.exe` subprocess calls completely while using the
 //! exact same underlying Rust DJI protobuf/quaternion parser used by Gyroflow.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,14 +103,25 @@ fn extract_o4_omega_single_impl(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
-    let file = File::open(path)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `telemetry-parser` reads header/footer in 5-15 MiB chunks and then seeks to sparse
+        // ~500 B `djmd` packets spaced ~270 KiB apart across `mdat`. Passing raw `File` with
+        // `FILE_FLAG_RANDOM_ACCESS` avoids both user-space `BufReader` discard/refill
+        // amplification and kernel sequential read-ahead of skipped HEVC frames on SD cards.
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+        open_opts.custom_flags(FILE_FLAG_RANDOM_ACCESS);
+    }
+    let mut file = open_opts.open(path)?;
     let size = file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let inner_cancel = Arc::new(AtomicBool::new(false));
     let inner_cancel_cb = Arc::clone(&inner_cancel);
     let cb_cell = std::cell::RefCell::new(progress_cb);
     let input = Input::from_stream(
-        &mut reader,
+        &mut file,
         size,
         path,
         |p| {
