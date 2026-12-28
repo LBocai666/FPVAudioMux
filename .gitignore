@@ -9,6 +9,10 @@ __pycache__/
 .venv/
 venv/
 
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
 # OS & temporary files
 .DS_Store
 Thumbs.db
