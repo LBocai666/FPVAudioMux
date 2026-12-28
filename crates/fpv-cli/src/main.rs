@@ -23,11 +23,29 @@ enum Commands {
     ProbeMp4 { path: PathBuf },
     /// Extract DJI O4 IMU angular velocities directly via telemetry-parser
     ExtractO4 { paths: Vec<PathBuf> },
+    /// Align Betaflight .bbl against 1 or more DJI O4 MP4 segments
+    AlignBbl { bbl: PathBuf, mp4s: Vec<PathBuf> },
+    /// Align EdgeTX .log against 1 or more DJI O4 MP4 segments
+    AlignLog { log: PathBuf, mp4s: Vec<PathBuf> },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::AlignBbl { bbl, mp4s } => {
+            let res = fpv_core::align::align_bbl_to_o4(&mp4s, &bbl, None, |m| eprintln!("{m}"))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::AlignLog { log, mp4s } => {
+            let res = fpv_core::align::align_flylog_to_o4(
+                &mp4s,
+                &log,
+                None,
+                fpv_core::align::DEFAULT_RESPONSE_COMP_MS,
+                |m| eprintln!("{m}"),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res.align)?);
+        }
         Commands::ExtractO4 { paths } => {
             let t0 = std::time::Instant::now();
             let o4 = fpv_core::o4_imu::load_o4_omega_sequence(&paths, |_| {})?;

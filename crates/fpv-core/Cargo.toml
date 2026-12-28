@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
+nalgebra.workspace = true
+realfft.workspace = true
 serde.workspace = true
 telemetry-parser.workspace = true
 thiserror.workspace = true
