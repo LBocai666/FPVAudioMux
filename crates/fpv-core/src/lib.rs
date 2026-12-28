@@ -1,5 +1,6 @@
 pub mod alac;
 pub mod align;
+pub mod audio_synth;
 pub mod bbl_parser;
 pub mod dsp;
 pub mod error;

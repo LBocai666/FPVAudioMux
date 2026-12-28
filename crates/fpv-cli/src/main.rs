@@ -39,11 +39,177 @@ enum Commands {
         offset_s: f64,
         mp4s: Vec<PathBuf>,
     },
+    /// Synthesize 48kHz Stereo WAV from a Betaflight .bbl
+    SynthBbl {
+        bbl: PathBuf,
+        out_wav: PathBuf,
+        #[arg(long, default_value = "cinewhoop")]
+        preset: String,
+        #[arg(long, default_value = "cinematic")]
+        style: String,
+        #[arg(long)]
+        start_s: Option<f64>,
+        #[arg(long)]
+        clip_duration_s: Option<f64>,
+        #[arg(long, allow_hyphen_values = true)]
+        loudness_db: Option<f64>,
+        #[arg(long)]
+        propwash_rip: Option<f64>,
+    },
+    /// Synthesize 48kHz Stereo WAV from an EdgeTX .log (with optional DJI O4 MP4 gyro fusion)
+    SynthLog {
+        log: PathBuf,
+        out_wav: PathBuf,
+        #[arg(long, default_value = "cinewhoop")]
+        preset: String,
+        #[arg(long, default_value = "cinematic")]
+        style: String,
+        #[arg(long)]
+        mp4: Option<PathBuf>,
+        #[arg(long)]
+        start_s: Option<f64>,
+        #[arg(long)]
+        clip_duration_s: Option<f64>,
+        #[arg(long)]
+        compare_bbl_pan: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::SynthBbl {
+            bbl,
+            out_wav,
+            preset,
+            style,
+            start_s,
+            clip_duration_s,
+            loudness_db,
+            propwash_rip,
+        } => {
+            let pid = fpv_core::audio_synth::DronePresetId::parse_id(&preset);
+            let sid = fpv_core::audio_synth::SoundStyleId::parse_id(&style);
+            let mut tun = sid.profile().defaults;
+            if let Some(ld) = loudness_db {
+                tun.loudness_db = ld;
+            }
+            if let Some(pw) = propwash_rip {
+                tun.propwash_rip = pw;
+            }
+            let out = fpv_core::audio_synth::synthesize_from_bbl(
+                &bbl,
+                pid,
+                sid,
+                Some(tun),
+                None,
+                start_s,
+                clip_duration_s,
+                |m| eprintln!("{m}"),
+            )?;
+            fpv_core::audio_synth::synthesize_to_wav_file(&out, &out_wav)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "frames": out.frames,
+                    "duration_s": out.duration_s,
+                    "render_ms": out.render_ms,
+                    "o4_fused": out.o4_fused,
+                    "metrics": out.metrics,
+                })
+            );
+        }
+        Commands::SynthLog {
+            log,
+            out_wav,
+            preset,
+            style,
+            mp4,
+            start_s,
+            clip_duration_s,
+            compare_bbl_pan,
+        } => {
+            let pid = fpv_core::audio_synth::DronePresetId::parse_id(&preset);
+            let sid = fpv_core::audio_synth::SoundStyleId::parse_id(&style);
+            let parsed = fpv_core::flylog::parse_flylog(&log)?;
+            let tele = if let Some(mp4_p) = mp4 {
+                let al = fpv_core::align::align_flylog_to_o4(
+                    &[mp4_p],
+                    &log,
+                    Some(&parsed),
+                    fpv_core::align::DEFAULT_RESPONSE_COMP_MS,
+                    |m| eprintln!("{m}"),
+                )?;
+                let fuse = fpv_core::audio_synth::O4FusionInput {
+                    o4: &al.o4_omega,
+                    offset_s: al.align.offset_s,
+                    r_o4_to_body: Some(al.r_o4_to_body),
+                    rot_confidence: al.rot_confidence,
+                };
+                fpv_core::audio_synth::telemetry_from_flylog(
+                    &parsed,
+                    pid,
+                    Some(fuse),
+                    start_s,
+                    clip_duration_s,
+                )?
+            } else {
+                fpv_core::audio_synth::telemetry_from_flylog(
+                    &parsed,
+                    pid,
+                    None,
+                    start_s,
+                    clip_duration_s,
+                )?
+            };
+            let pan_corr_vs_bbl = if let Some(bbl_p) = compare_bbl_pan {
+                let bbl = fpv_core::bbl_parser::parse_bbl(&bbl_p)?;
+                let tb =
+                    fpv_core::audio_synth::telemetry_from_bbl(&bbl, pid, start_s, clip_duration_s)?;
+                let n = tb.gyro_dps.len().min(tele.gyro_dps.len());
+                let x: Vec<f64> = (0..n)
+                    .map(|i| {
+                        ((tb.gyro_dps[i][0] * 0.72 + tb.gyro_dps[i][2] * 0.28) / 620.0)
+                            .clamp(-0.24, 0.24)
+                    })
+                    .collect();
+                let y: Vec<f64> = (0..n)
+                    .map(|i| {
+                        ((tele.gyro_dps[i][0] * 0.72 + tele.gyro_dps[i][2] * 0.28) / 620.0)
+                            .clamp(-0.24, 0.24)
+                    })
+                    .collect();
+                let mx = x.iter().sum::<f64>() / n as f64;
+                let my = y.iter().sum::<f64>() / n as f64;
+                let mut cov = 0.0;
+                let mut vx = 0.0;
+                let mut vy = 0.0;
+                for (&a, &b) in x.iter().zip(&y) {
+                    cov += (a - mx) * (b - my);
+                    vx += (a - mx).powi(2);
+                    vy += (b - my).powi(2);
+                }
+                Some((cov / (vx * vy).sqrt().max(1e-12) * 10000.0).round() / 10000.0)
+            } else {
+                None
+            };
+            let out =
+                fpv_core::audio_synth::synthesize_telemetry(&tele, pid, sid, None, None, |m| {
+                    eprintln!("{m}")
+                })?;
+            fpv_core::audio_synth::synthesize_to_wav_file(&out, &out_wav)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "frames": out.frames,
+                    "duration_s": out.duration_s,
+                    "render_ms": out.render_ms,
+                    "o4_fused": out.o4_fused,
+                    "pan_corr_vs_bbl": pan_corr_vs_bbl,
+                    "metrics": out.metrics,
+                })
+            );
+        }
         Commands::EncodeAlac { wav, out_mp4 } => {
             let (sr, pcm) = fpv_core::alac::read_wav_pcm16_stereo(&wav)?;
             let alac = fpv_core::alac::encode_pcm16_stereo_to_alac(&pcm, sr)?;
