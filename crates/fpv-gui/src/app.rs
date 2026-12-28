@@ -1,7 +1,8 @@
 //! Main `eframe::App` implementation for FPV Audio Mux (native Rust desktop edition).
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -68,6 +69,7 @@ pub struct FpvAudioMuxApp {
     player: PreviewAudioPlayer,
     fc_modal: FcModalState,
     brand_icon: Option<egui::TextureHandle>,
+    gyroflow_exe: Option<PathBuf>,
 
     mode: AppMode,
 
@@ -131,6 +133,7 @@ impl FpvAudioMuxApp {
             icon_img,
             egui::TextureOptions::LINEAR,
         ));
+        let gyroflow_exe = detect_gyroflow_exe();
 
         Self {
             config,
@@ -139,6 +142,7 @@ impl FpvAudioMuxApp {
             player: PreviewAudioPlayer::new(),
             fc_modal: FcModalState::default(),
             brand_icon,
+            gyroflow_exe,
             mode: AppMode::Single,
             single_videos: Vec::new(),
             single_bbl: None,
@@ -2669,6 +2673,7 @@ impl FpvAudioMuxApp {
             // Completed results list
             if !self.job_results.is_empty() {
                 ui.add_space(8.0);
+                let mut gyroflow_open_req: Option<String> = None;
                 for res in &self.job_results {
                     subcard_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -2692,6 +2697,27 @@ impl FpvAudioMuxApp {
                                 if ui.small_button("打开所在文件夹").clicked() {
                                     reveal_in_explorer(&res.mux.output_path);
                                 }
+                                if let Some(ref gf_exe) = self.gyroflow_exe {
+                                    let gf_btn = egui::Button::new(
+                                        RichText::new("用 Gyroflow 打开")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_SKY_DIM)
+                                    .stroke(Stroke::new(1.0, ACCENT_SKY))
+                                    .small();
+                                    if ui
+                                        .add(gf_btn)
+                                        .on_hover_text(format!(
+                                            "以独立窗口启动 {} 并载入此无损母版",
+                                            gf_exe.display()
+                                        ))
+                                        .clicked()
+                                    {
+                                        gyroflow_open_req = Some(res.mux.output_path.clone());
+                                    }
+                                }
                             });
                         });
                         if let Some(ref al) = res.align {
@@ -2710,13 +2736,25 @@ impl FpvAudioMuxApp {
                     });
                     ui.add_space(4.0);
                 }
-                ui.label(
-                    RichText::new(
-                        "提示：直接将生成文件拖入 Gyroflow 增稳（自动识别 DJI O4P；选择性 Trim 裁切导出推荐 .mp4 + AAC 或 .mov + PCM）。",
-                    )
-                    .color(TEXT_MUTED)
-                    .size(11.5),
-                );
+                if let Some(target_path) = gyroflow_open_req
+                    && let Some(ref gf_exe) = self.gyroflow_exe
+                {
+                    match launch_gyroflow(gf_exe, &target_path) {
+                        Ok(()) => {
+                            self.toast =
+                                Some((ACCENT_SKY, "已启动 Gyroflow 打开无损母版".into()));
+                        }
+                        Err(e) => {
+                            self.toast = Some((ACCENT_RED, e));
+                        }
+                    }
+                }
+                let tip = if self.gyroflow_exe.is_some() {
+                    "提示：可点击上方「用 Gyroflow 打开」一键增稳（自动识别 DJI O4P；选择性 Trim 裁切导出推荐 .mp4 + AAC 或 .mov + PCM）。"
+                } else {
+                    "提示：直接将生成文件拖入 Gyroflow 增稳（自动识别 DJI O4P；选择性 Trim 裁切导出推荐 .mp4 + AAC 或 .mov + PCM）。"
+                };
+                ui.label(RichText::new(tip).color(TEXT_MUTED).size(11.5));
             }
 
             if !self.job_errors.is_empty() {
@@ -2975,6 +3013,88 @@ fn paths_equal_ci(a: &Path, b: &Path) -> bool {
     na == nb
 }
 
+fn default_gyroflow_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"D:\Gyroflow\Gyroflow.exe"),
+        PathBuf::from(r"D:\Gyroflow-nightly\Gyroflow.exe"),
+        PathBuf::from(r"C:\Program Files\Gyroflow\Gyroflow.exe"),
+    ]
+}
+
+fn find_gyroflow_exe(
+    fixed_candidates: &[PathBuf],
+    local_appdata: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    for candidate in fixed_candidates {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+    }
+    if let Some(local) = local_appdata
+        && !local.is_empty()
+    {
+        let p = PathBuf::from(local).join("Gyroflow").join("Gyroflow.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for exe_name in ["Gyroflow.exe", "gyroflow.exe"] {
+                let p = dir.join(exe_name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_gyroflow_exe() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA");
+    let path_env = std::env::var_os("PATH");
+    find_gyroflow_exe(
+        &default_gyroflow_candidates(),
+        local.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+fn build_gyroflow_open_args(file_path: &str) -> (&'static str, String) {
+    let clean = file_path.trim().trim_start_matches(r"\\?\").to_string();
+    ("--open", clean)
+}
+
+fn launch_gyroflow(gyroflow_exe: &Path, file_path: &str) -> Result<(), String> {
+    if !gyroflow_exe.is_file() {
+        return Err(format!(
+            "未找到 Gyroflow 可执行文件: {}",
+            gyroflow_exe.display()
+        ));
+    }
+    let (flag, target) = build_gyroflow_open_args(file_path);
+    let mut cmd = Command::new(gyroflow_exe);
+    cmd.arg(flag)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动 Gyroflow 失败: {e}"))
+}
+
 fn build_explorer_select_args(file_path: &str) -> (String, String) {
     let clean = file_path.trim().trim_start_matches(r"\\?\").to_string();
     ("/select,".to_string(), clean)
@@ -3007,6 +3127,7 @@ mod tests {
             player: PreviewAudioPlayer::new(),
             fc_modal: FcModalState::default(),
             brand_icon: None,
+            gyroflow_exe: None,
             mode: AppMode::Single,
             single_videos: Vec::new(),
             single_bbl: None,
@@ -3305,6 +3426,167 @@ mod tests {
         assert!(
             (val - def_val).abs() < 1e-6,
             "double-clicking label failed to reset value: got {val}, expected {def_val}"
+        );
+    }
+
+    #[test]
+    fn gyroflow_detection_respects_priority_localappdata_path_and_missing() {
+        let root =
+            std::env::temp_dir().join(format!("fpv_gui_gyroflow_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cand1 = root.join("d_gyroflow").join("Gyroflow.exe");
+        let cand2 = root.join("d_nightly").join("Gyroflow.exe");
+        let cand3 = root.join("pf_gyroflow").join("Gyroflow.exe");
+        let local_root = root.join("local_appdata");
+        let local_exe = local_root.join("Gyroflow").join("Gyroflow.exe");
+        let path_dir1 = root.join("path_dir_empty");
+        let path_dir2 = root.join("path dir with space");
+        let path_exe = path_dir2.join("Gyroflow.exe");
+        std::fs::create_dir_all(&path_dir1).unwrap();
+        std::fs::create_dir_all(&path_dir2).unwrap();
+
+        let fixed = vec![cand1.clone(), cand2.clone(), cand3.clone()];
+        let joined_path = std::env::join_paths([
+            PathBuf::new(), // empty PATH segment must not match CWD
+            path_dir1.clone(),
+            path_dir2.clone(),
+        ])
+        .unwrap();
+
+        // 1) None installed -> None
+        assert_eq!(
+            find_gyroflow_exe(&fixed, Some(local_root.as_os_str()), Some(&joined_path)),
+            None
+        );
+
+        // 2) Directory named Gyroflow.exe must be ignored (is_file() only)
+        std::fs::create_dir_all(&cand1).unwrap();
+        assert_eq!(
+            find_gyroflow_exe(&fixed, Some(local_root.as_os_str()), Some(&joined_path)),
+            None
+        );
+        std::fs::remove_dir_all(&cand1).unwrap();
+
+        // 3) Found in PATH
+        std::fs::write(&path_exe, b"stub").unwrap();
+        assert_eq!(
+            find_gyroflow_exe(&fixed, Some(local_root.as_os_str()), Some(&joined_path)),
+            Some(path_exe.clone())
+        );
+
+        // 4) LOCALAPPDATA takes precedence over PATH
+        std::fs::create_dir_all(local_exe.parent().unwrap()).unwrap();
+        std::fs::write(&local_exe, b"stub").unwrap();
+        assert_eq!(
+            find_gyroflow_exe(&fixed, Some(local_root.as_os_str()), Some(&joined_path)),
+            Some(local_exe.clone())
+        );
+
+        // 5) Fixed candidates take precedence over LOCALAPPDATA and follow exact order
+        std::fs::create_dir_all(cand2.parent().unwrap()).unwrap();
+        std::fs::write(&cand2, b"stub").unwrap();
+        assert_eq!(
+            find_gyroflow_exe(&fixed, Some(local_root.as_os_str()), Some(&joined_path)),
+            Some(cand2.clone())
+        );
+
+        std::fs::create_dir_all(cand1.parent().unwrap()).unwrap();
+        std::fs::write(&cand1, b"stub").unwrap();
+        assert_eq!(
+            find_gyroflow_exe(&fixed, Some(local_root.as_os_str()), Some(&joined_path)),
+            Some(cand1.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gyroflow_open_args_strips_extended_prefix_and_missing_exe_errors() {
+        let (flag, target) =
+            build_gyroflow_open_args(r"  \\?\H:\飞行 测试\out\DJI_0013_bbl_audio.mp4 ");
+        assert_eq!(flag, "--open");
+        assert_eq!(target, r"H:\飞行 测试\out\DJI_0013_bbl_audio.mp4");
+
+        let missing = std::env::temp_dir().join("definitely_no_such_gyroflow_exe_999999.exe");
+        let err = launch_gyroflow(&missing, &target).unwrap_err();
+        assert!(err.contains("未找到 Gyroflow"), "err={err}");
+    }
+
+    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn headless_egui_result_card_hides_or_shows_gyroflow_button() {
+        use fpv_core::mp4_mux::MuxResult;
+
+        let make_result = || PipelineItemResult {
+            source_videos: vec![PathBuf::from(r"H:\飞行测试\o4pro\DJI_0013_D.MP4")],
+            mode_tag: "bbl".into(),
+            mux: MuxResult {
+                output_path: r"H:\飞行测试\o4pro\output_video\DJI_0013_D_bbl_audio.mp4".into(),
+                overwrote_existing: false,
+                output_size: 1_471_000_000,
+                orig_size: 1_470_000_000,
+                segment_count: 1,
+                audio_track_id: Some(4),
+                video_duration_s: 88.3,
+            },
+            align: None,
+            o4_fused: false,
+            render_ms: Some(250),
+            metrics: None,
+        };
+
+        let render_texts = |gf_exe: Option<PathBuf>| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut app = make_test_app();
+            app.gyroflow_exe = gf_exe;
+            app.job_results = vec![make_result()];
+            let mut texts = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ui_ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_step3_export(ui, &ui_ctx);
+                });
+            });
+            for clipped in &out.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            out.textures_delta.clear();
+            texts
+        };
+
+        // Hidden when Gyroflow is not detected
+        let texts_hidden = render_texts(None);
+        assert!(
+            texts_hidden.iter().any(|t| t.contains("打开所在文件夹")),
+            "expected reveal folder button"
+        );
+        assert!(
+            !texts_hidden.iter().any(|t| t.contains("用 Gyroflow 打开")),
+            "Gyroflow button must be hidden when not installed: {texts_hidden:?}"
+        );
+
+        // Visible when Gyroflow is detected
+        let texts_shown = render_texts(Some(PathBuf::from(r"D:\Gyroflow\Gyroflow.exe")));
+        assert!(
+            texts_shown.iter().any(|t| t.contains("打开所在文件夹")),
+            "expected reveal folder button"
+        );
+        assert!(
+            texts_shown.iter().any(|t| t.contains("用 Gyroflow 打开")),
+            "Gyroflow button must be visible when detected: {texts_shown:?}"
         );
     }
 }
