@@ -85,44 +85,6 @@ pub const TOP_BAR_H: f32 = 56.0;
 pub const BOTTOM_BAR_H: f32 = 64.0;
 pub const LOG_PANEL_H: f32 = 128.0;
 
-// Temporary legacy aliases removed once Stage 2 & Stage 3 migrate app.rs & fc_modal.rs.
-#[allow(dead_code)]
-pub const BG_CANVAS: Color32 = BG_0;
-#[allow(dead_code)]
-pub const BG_HEADER: Color32 = BG_1;
-#[allow(dead_code)]
-pub const BG_CARD: Color32 = BG_2;
-#[allow(dead_code)]
-pub const BG_CARD_ALT: Color32 = BG_3;
-#[allow(dead_code)]
-pub const BG_INPUT: Color32 = BG_1;
-#[allow(dead_code)]
-pub const BORDER_SUBTLE: Color32 = BG_3;
-#[allow(dead_code)]
-pub const BORDER_ACTIVE: Color32 = ACCENT;
-#[allow(dead_code)]
-pub const TEXT_PRIMARY: Color32 = TX_1;
-#[allow(dead_code)]
-pub const TEXT_SECONDARY: Color32 = TX_2;
-#[allow(dead_code)]
-pub const TEXT_MUTED: Color32 = TX_3;
-#[allow(dead_code)]
-pub const ACCENT_SKY: Color32 = ACCENT;
-#[allow(dead_code)]
-pub const ACCENT_SKY_DIM: Color32 = ACCENT_DIM;
-#[allow(dead_code)]
-pub const ACCENT_AMBER: Color32 = WARN;
-#[allow(dead_code)]
-pub const ACCENT_AMBER_BG: Color32 = WARN_DIM;
-#[allow(dead_code)]
-pub const ACCENT_GREEN: Color32 = OK;
-#[allow(dead_code)]
-pub const ACCENT_GREEN_BG: Color32 = OK_DIM;
-#[allow(dead_code)]
-pub const ACCENT_RED: Color32 = ERR;
-#[allow(dead_code)]
-pub const ACCENT_RED_BG: Color32 = ERR_DIM;
-
 pub fn bold_family() -> FontFamily {
     FontFamily::Name(Arc::from("bold"))
 }
@@ -340,42 +302,6 @@ pub fn left_bar_frame<R>(
     resp
 }
 
-#[allow(dead_code)]
-pub fn card_frame() -> Frame {
-    slot_frame()
-}
-
-#[allow(dead_code)]
-pub fn subcard_frame() -> Frame {
-    Frame::new()
-        .fill(BG_1)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(R_2))
-        .inner_margin(Margin::symmetric(10, 8))
-}
-
-#[allow(dead_code)]
-pub fn badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(R_1))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).size(FS_XS));
-        });
-}
-
-#[allow(dead_code)]
-pub fn step_header(ui: &mut egui::Ui, _step_num: &str, title: &str, subtitle: &str) {
-    ui.horizontal(|ui| {
-        ui.label(bold_text(title, FS_M, TX_1));
-        if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle).color(TX_3).size(FS_S));
-        }
-    });
-}
-
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
@@ -397,17 +323,6 @@ pub fn format_duration(secs: f64) -> String {
     } else {
         format!("{rem:.1}s")
     }
-}
-
-/// Paint a crisp dashed rounded border around `rect` (used for drop-zone & drag overlay).
-pub fn paint_dashed_rect(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    dash_len: f32,
-    gap_len: f32,
-    stroke: Stroke,
-) {
-    paint_dashed_rounded_rect(painter, rect, 6.0, dash_len, gap_len, stroke);
 }
 
 /// Paint a dashed rounded rectangle with rounded corner arcs approximated cleanly.

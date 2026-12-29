@@ -98,15 +98,6 @@ pub fn short_style_label(style: SoundStyleId) -> &'static str {
     }
 }
 
-pub fn short_style_tagline(style: SoundStyleId) -> &'static str {
-    match style {
-        SoundStyleId::Cinematic => "温润灵动 · 耐听不刺耳",
-        SoundStyleId::BgmBed => "柔化中高频 · 专为配乐打底",
-        SoundStyleId::Realistic => "清亮生猛 · 还原机载实拍感",
-        SoundStyleId::Pure => "极低风噪 · 纯净跟手线条",
-    }
-}
-
 pub fn short_slider_hint(key: &str) -> &'static str {
     match key {
         "pitch_scale" => "左低沉大机 / 右轻盈高亢",

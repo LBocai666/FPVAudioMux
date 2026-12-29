@@ -12,14 +12,20 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2,
+};
 use fpv_fc::manager::{FcBlackboxManager, FcStatus};
 use fpv_fc::msc::ExportResult;
 
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_AMBER_BG, ACCENT_GREEN, ACCENT_GREEN_BG, ACCENT_RED, ACCENT_RED_BG,
-    ACCENT_SKY, ACCENT_SKY_DIM, BG_CARD, BG_CARD_ALT, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, badge, format_bytes, format_duration, subcard_frame,
+    ACCENT, BG_1, BG_2, ERR, ERR_DIM, FS_L, FS_M, FS_S, FS_XS, INFO, INFO_DIM, OK, OK_DIM, R_2,
+    R_3, R_4, SCRIM, TX_1, TX_2, TX_3, WARN, WARN_DIM, bold_text, format_bytes, format_duration,
+    left_bar_frame, mono_font, mono_text,
+};
+use crate::widgets::{
+    PillTone, accent_checkbox, btn_danger, btn_ghost, btn_primary, btn_secondary,
+    icon_close_button, progress_bar, status_pill,
 };
 
 enum FcBgResult {
@@ -49,6 +55,7 @@ pub struct FcModalState {
     export_dest_dir: String,
     erase_drawer_open: bool,
     erase_confirm_checked: bool,
+    skipped_open: bool,
 
     notice: Option<(Color32, String)>,
     last_export_detail: Option<ExportResult>,
@@ -70,6 +77,7 @@ impl Default for FcModalState {
             export_dest_dir: String::new(),
             erase_drawer_open: false,
             erase_confirm_checked: false,
+            skipped_open: false,
             notice: None,
             last_export_detail: None,
         }
@@ -98,18 +106,18 @@ impl FcModalState {
     /// Pure in-memory status dot color for the top-bar FC button (NEVER probes hardware).
     pub fn status_dot_color(&self) -> Color32 {
         match &self.status {
-            FcStatus::Idle { .. } => crate::theme::TX_3,
+            FcStatus::Idle { .. } => TX_3,
             FcStatus::FcConnected { fc, .. } => {
                 if fc.armed {
-                    crate::theme::ERR
+                    ERR
                 } else {
-                    crate::theme::OK
+                    OK
                 }
             }
-            FcStatus::MscMounted { .. } => crate::theme::INFO,
-            FcStatus::Busy { .. } | FcStatus::Erasing { .. } => crate::theme::WARN,
-            FcStatus::EraseDone { .. } => crate::theme::OK,
-            FcStatus::EraseError { .. } => crate::theme::ERR,
+            FcStatus::MscMounted { .. } => INFO,
+            FcStatus::Busy { .. } | FcStatus::Erasing { .. } => WARN,
+            FcStatus::EraseDone { .. } => OK,
+            FcStatus::EraseError { .. } => ERR,
         }
     }
 
@@ -175,10 +183,10 @@ impl FcModalState {
                     self.action_in_flight = false;
                     match res {
                         Ok(msg) => {
-                            self.notice = Some((ACCENT_SKY, msg));
+                            self.notice = Some((INFO, msg));
                             self.last_poll_done = None;
                         }
-                        Err(e) => self.notice = Some((ACCENT_RED, e)),
+                        Err(e) => self.notice = Some((ERR, e)),
                     }
                 }
                 FcBgResult::Export(res) => {
@@ -190,21 +198,21 @@ impl FcModalState {
                                 exp.copied_count, exp.renamed_count, exp.skipped_count
                             );
                             exported_dir = Some(PathBuf::from(&exp.dest_dir));
-                            self.notice = Some((ACCENT_GREEN, msg));
+                            self.notice = Some((OK, msg));
                             self.last_export_detail = Some(exp);
                             self.last_poll_done = None;
                         }
-                        Err(e) => self.notice = Some((ACCENT_RED, e)),
+                        Err(e) => self.notice = Some((ERR, e)),
                     }
                 }
                 FcBgResult::Eject(res) => {
                     self.action_in_flight = false;
                     match res {
                         Ok(msg) => {
-                            self.notice = Some((ACCENT_GREEN, msg));
+                            self.notice = Some((OK, msg));
                             self.last_poll_done = None;
                         }
-                        Err(e) => self.notice = Some((ACCENT_RED, e)),
+                        Err(e) => self.notice = Some((ERR, e)),
                     }
                 }
                 FcBgResult::StartErase(res) => {
@@ -212,10 +220,10 @@ impl FcModalState {
                     self.erase_confirm_checked = false;
                     match res {
                         Ok(msg) => {
-                            self.notice = Some((ACCENT_AMBER, msg));
+                            self.notice = Some((WARN, msg));
                             self.last_poll_done = None;
                         }
-                        Err(e) => self.notice = Some((ACCENT_RED, e)),
+                        Err(e) => self.notice = Some((ERR, e)),
                     }
                 }
             }
@@ -232,76 +240,114 @@ impl FcModalState {
         }
         action.exported_dest_dir = self.drain_messages();
 
-        // Serialized gentle polling while modal is open (NEVER poll while an active COM/MSC
-        // operation is in flight, avoiding Win32 port-busy / volume-lock collisions).
-        let poll_interval = match self.status {
-            FcStatus::Erasing { .. } => Duration::from_millis(600),
-            _ => Duration::from_millis(1600),
-        };
-        let due = self
-            .last_poll_done
-            .map(|t| t.elapsed() >= poll_interval)
-            .unwrap_or(true);
-        if due && !self.poll_in_flight && !self.action_in_flight {
-            self.trigger_poll(false, ctx);
+        // Only poll when manager has been initialized (never probes in pure mock tests)
+        if self.manager.is_some() {
+            let poll_interval = match self.status {
+                FcStatus::Erasing { .. } => Duration::from_millis(600),
+                _ => Duration::from_millis(1600),
+            };
+            let due = self
+                .last_poll_done
+                .map(|t| t.elapsed() >= poll_interval)
+                .unwrap_or(true);
+            if due && !self.poll_in_flight && !self.action_in_flight {
+                self.trigger_poll(false, ctx);
+            }
+            ctx.request_repaint_after(Duration::from_millis(400));
         }
-        ctx.request_repaint_after(Duration::from_millis(400));
 
-        let max_modal_h = (ctx.content_rect().height() - 120.0).max(260.0);
-        let mut is_open = self.open;
-        egui::Window::new("飞控黑匣子导出与闪存工具")
-            .open(&mut is_open)
+        // Full-screen warm dark scrim blocking clicks to main workbench
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("fc_modal_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, SCRIM);
+            });
+
+        let modal_w = (screen.width() - 40.0).clamp(360.0, 560.0);
+        let max_modal_h = (screen.height() - 56.0).max(240.0);
+        let mut close_req = false;
+
+        egui::Window::new("飞控黑匣子弹窗")
+            .title_bar(false)
             .collapsible(false)
-            .resizable(true)
-            .default_width(640.0)
-            .min_width(520.0)
+            .resizable(false)
+            .fixed_size(Vec2::new(modal_w, 0.0))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(18)),
+                    .fill(BG_1)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(20)),
             )
             .show(ctx, |ui| {
+                // Header row
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_close_button(ui, "关闭").clicked() {
+                            close_req = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(bold_text("飞控黑匣子", FS_L, TX_1));
+                        });
+                    });
+                });
+                ui.add_space(12.0);
+
                 egui::ScrollArea::vertical()
                     .max_height(max_modal_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        // Safety statement banner
-                        subcard_frame().show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                badge(ui, "安全白名单保护", ACCENT_GREEN, ACCENT_GREEN_BG);
-                                ui.label(
-                                    RichText::new(
-                                        "仅支持只读查询、切换 U 盘模式与清空黑匣子闪存，绝不修改任何 PID/端口/模式配置。",
-                                    )
-                                    .color(TEXT_SECONDARY)
-                                    .size(12.0),
-                                );
+                        // Safety whitelist statement (.safe)
+                        Frame::new()
+                            .fill(INFO_DIM)
+                            .corner_radius(CornerRadius::same(R_3))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let (sq_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                    ui.painter()
+                                        .rect_filled(sq_r, CornerRadius::same(2), INFO);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                                        ui.label(bold_text("安全白名单", FS_S, INFO));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "本工具只执行 3 类指令：只读查询 · 进入 U 盘 · 擦除闪存。绝不修改飞控参数、端口或模式，也不保存配置。",
+                                                )
+                                                .color(TX_1)
+                                                .size(FS_S),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                });
                             });
-                        });
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
 
                         if let Some((col, ref msg)) = self.notice {
-                            let bg = if col == ACCENT_RED {
-                                ACCENT_RED_BG
-                            } else if col == ACCENT_GREEN {
-                                ACCENT_GREEN_BG
-                            } else if col == ACCENT_AMBER {
-                                ACCENT_AMBER_BG
+                            let bg = if col == ERR {
+                                ERR_DIM
+                            } else if col == OK {
+                                OK_DIM
+                            } else if col == WARN {
+                                WARN_DIM
                             } else {
-                                ACCENT_SKY_DIM
+                                INFO_DIM
                             };
-                            Frame::new()
-                                .fill(bg)
-                                .stroke(Stroke::new(1.0, col.linear_multiply(0.6)))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(msg).color(col).size(12.5));
-                                });
-                            ui.add_space(10.0);
+                            left_bar_frame(ui, col, bg, R_3, Margin::symmetric(12, 8), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).color(col).size(FS_S))
+                                        .wrap(),
+                                );
+                            });
+                            ui.add_space(12.0);
                         }
 
                         let status_snapshot = self.status.clone();
@@ -335,7 +381,7 @@ impl FcModalState {
                     });
             });
 
-        if !is_open {
+        if close_req || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.close();
         }
         action
@@ -347,31 +393,31 @@ impl FcModalState {
         ctx: &egui::Context,
         last_export: Option<&fpv_fc::manager::LastExportSummary>,
     ) {
-        subcard_frame().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("未检测到 Betaflight 飞控或飞控 U 盘")
-                        .size(15.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "请用带数据传输功能的 USB 线将飞控连接至电脑（无需插锂电池，并请先关闭 Betaflight 地面站）。",
-                    )
-                    .size(12.5)
-                    .color(TEXT_SECONDARY),
-                );
-                ui.add_space(10.0);
-                if ui.button("立即重新检测").clicked() {
-                    self.notice = None;
-                    self.trigger_poll(false, ctx);
-                }
-                ui.add_space(6.0);
+        Frame::new()
+            .fill(BG_2)
+            .corner_radius(CornerRadius::same(R_3))
+            .inner_margin(Margin::symmetric(16, 18))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(bold_text("未检测到 Betaflight 飞控或飞控 U 盘", FS_M, TX_1));
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "请用带数据传输功能的 USB 线连接飞控（无需插电池，并先关闭 Betaflight 地面站）。",
+                            )
+                            .color(TX_2)
+                            .size(FS_S),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    if btn_secondary(ui, "立即重新检测", false).clicked() {
+                        self.notice = None;
+                        self.trigger_poll(false, ctx);
+                    }
+                });
             });
-        });
         if let Some(le) = last_export {
             self.render_last_export_summary(ui, le);
         }
@@ -384,24 +430,15 @@ impl FcModalState {
         message: &str,
         last_export: Option<&fpv_fc::manager::LastExportSummary>,
     ) {
-        Frame::new()
-            .fill(ACCENT_AMBER_BG)
-            .stroke(Stroke::new(1.0, ACCENT_AMBER))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("检测到飞控串口被占用")
-                        .strong()
-                        .color(ACCENT_AMBER),
-                );
-                ui.add_space(4.0);
-                ui.label(RichText::new(message).color(TEXT_PRIMARY).size(12.5));
-                ui.add_space(8.0);
-                if ui.button("关闭地面站后点此重试").clicked() {
-                    self.trigger_poll(false, ctx);
-                }
-            });
+        left_bar_frame(ui, WARN, WARN_DIM, R_3, Margin::symmetric(14, 12), |ui| {
+            ui.label(bold_text("检测到飞控串口被占用", FS_M, WARN));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(message).color(TX_1).size(FS_S)).wrap());
+            ui.add_space(10.0);
+            if btn_secondary(ui, "关闭地面站后点此重试", false).clicked() {
+                self.trigger_poll(false, ctx);
+            }
+        });
         if let Some(le) = last_export {
             self.render_last_export_summary(ui, le);
         }
@@ -414,110 +451,116 @@ impl FcModalState {
         fc: &fpv_fc::serial::FcInfo,
         last_export: Option<&fpv_fc::manager::LastExportSummary>,
     ) {
-        subcard_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                badge(ui, "飞控已连接", ACCENT_GREEN, ACCENT_GREEN_BG);
-                let title = if fc.craft_name.is_empty() {
-                    fc.board_name.clone()
-                } else {
-                    format!("{} ({})", fc.craft_name, fc.board_name)
-                };
-                ui.label(RichText::new(title).size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · BF {} · API {}",
-                            fc.port, fc.fc_version, fc.api_version
-                        ))
-                        .color(TEXT_MUTED)
-                        .size(12.0),
-                    );
+        // Device card (.dev)
+        Frame::new()
+            .fill(BG_2)
+            .corner_radius(CornerRadius::same(R_3))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if fc.armed {
+                            status_pill(ui, "已解锁 · 已拦截", PillTone::Err);
+                        } else {
+                            status_pill(ui, "已连接 · 未解锁", PillTone::Ok);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let title = if fc.craft_name.is_empty() {
+                                fc.board_name.clone()
+                            } else {
+                                format!("{} ({})", fc.craft_name, fc.board_name)
+                            };
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(bold_text(&title, FS_M, TX_1));
+                                ui.label(mono_text(
+                                    format!(
+                                        "{} {} · API {} · {}",
+                                        fc.fc_variant, fc.fc_version, fc.api_version, fc.port
+                                    ),
+                                    FS_S,
+                                    TX_2,
+                                ));
+                            });
+                        });
+                    });
                 });
             });
 
-            ui.add_space(10.0);
-
-            if fc.flash.supported {
-                let frac = if fc.flash.total_bytes > 0 {
-                    (fc.flash.used_bytes as f32 / fc.flash.total_bytes as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("板载黑匣子闪存：").color(TEXT_SECONDARY));
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {} ({:.1}%)",
+        // Flash occupancy (.flash)
+        if fc.flash.supported {
+            ui.add_space(12.0);
+            let frac = if fc.flash.total_bytes > 0 {
+                (fc.flash.used_bytes as f32 / fc.flash.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(mono_text(
+                        format!(
+                            "{} / {} · {:.0}%",
                             format_bytes(u64::from(fc.flash.used_bytes)),
                             format_bytes(u64::from(fc.flash.total_bytes)),
                             fc.flash.used_pct
-                        ))
-                        .strong(),
-                    );
+                        ),
+                        FS_S,
+                        TX_2,
+                    ));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new("闪存占用").color(TX_2).size(FS_S));
+                    });
                 });
-                ui.add_space(4.0);
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .desired_height(10.0)
-                        .fill(if frac > 0.85 {
-                            ACCENT_AMBER
-                        } else {
-                            ACCENT_SKY
-                        }),
-                );
-            } else {
+            });
+            ui.add_space(6.0);
+            progress_bar(ui, frac, 10.0, None, false);
+        } else {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("当前飞控未启用板载黑匣子闪存（无法导出或擦除）。")
+                    .color(WARN)
+                    .size(FS_S),
+            );
+        }
+
+        if fc.armed {
+            ui.add_space(10.0);
+            left_bar_frame(ui, ERR, ERR_DIM, R_3, Margin::symmetric(12, 8), |ui| {
                 ui.label(
-                    RichText::new("当前飞控未启用板载黑匣子闪存（无法导出或擦除）。")
-                        .color(ACCENT_AMBER),
+                    RichText::new("安全拦截：检测到飞控处于解锁状态，请先停桨锁定！")
+                        .color(ERR)
+                        .size(FS_S),
                 );
-            }
+            });
+        }
 
-            if fc.armed {
-                ui.add_space(8.0);
-                badge(
-                    ui,
-                    "安全拦截：检测到飞控处于解锁状态，请先停桨锁定！",
-                    ACCENT_RED,
-                    ACCENT_RED_BG,
-                );
+        // Actions row
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if btn_ghost(ui, "重新检测", true).clicked() {
+                self.trigger_poll(false, ctx);
             }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_msc = !fc.armed && fc.flash.supported && !self.action_in_flight;
-                let btn = egui::Button::new(
-                    RichText::new("进入 U 盘模式（导出 .bbl 日志）")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(if can_msc { ACCENT_SKY_DIM } else { BG_CARD_ALT })
-                .stroke(Stroke::new(
-                    1.0,
-                    if can_msc { ACCENT_SKY } else { BORDER_SUBTLE },
-                ));
-
-                if ui.add_enabled(can_msc, btn).clicked() {
+                if ui
+                    .add_enabled_ui(can_msc, |ui| btn_primary(ui, "进入 U 盘导出模式", false))
+                    .inner
+                    .clicked()
+                {
                     self.trigger_enter_msc(&fc.port, ctx);
-                }
-
-                if ui.button("刷新状态").clicked() {
-                    self.trigger_poll(false, ctx);
                 }
             });
         });
 
-        // Two-step confirmed flash erase zone
+        // Two-step confirmed flash erase zone (.danger)
         if fc.flash.supported {
-            ui.add_space(10.0);
-            let hdr_text = if self.erase_drawer_open {
-                "收起闪存擦除区"
+            ui.add_space(12.0);
+            let hdr_txt = if self.erase_drawer_open {
+                "▾ 收起闪存擦除区"
             } else {
-                "清空板载黑匣子闪存（需二次确认）"
+                "▸ 清空板载黑匣子闪存（需二次确认）"
             };
-            if ui
-                .button(RichText::new(hdr_text).color(ACCENT_AMBER).size(12.5))
-                .clicked()
-            {
+            if btn_ghost(ui, hdr_txt, true).clicked() {
                 self.erase_drawer_open = !self.erase_drawer_open;
                 self.erase_confirm_checked = false;
             }
@@ -525,43 +568,43 @@ impl FcModalState {
             if self.erase_drawer_open {
                 ui.add_space(6.0);
                 Frame::new()
-                    .fill(ACCENT_RED_BG.linear_multiply(0.55))
-                    .stroke(Stroke::new(1.0, ACCENT_RED.linear_multiply(0.6)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(12))
+                    .fill(ERR_DIM)
+                    .corner_radius(CornerRadius::same(R_4))
+                    .inner_margin(Margin::symmetric(14, 12))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "警告：全片擦除将永久清空飞控芯片内所有黑匣子日志，通常需要 10–30 秒，期间请勿拔掉 USB。",
+                        ui.label(bold_text("清空黑匣子闪存", FS_M, ERR));
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "擦除后无法恢复，通常需要 10–30 秒，期间不要断电或拔线。",
+                                )
+                                .color(TX_2)
+                                .size(FS_S),
                             )
-                            .color(TEXT_PRIMARY)
-                            .size(12.5),
-                        );
-                        ui.add_space(6.0);
-                        ui.checkbox(
-                            &mut self.erase_confirm_checked,
-                            "我已确认需要保留的 .bbl 日志均已导出到电脑，确认清空飞控闪存",
+                            .wrap(),
                         );
                         ui.add_space(8.0);
+                        accent_checkbox(
+                            ui,
+                            &mut self.erase_confirm_checked,
+                            "我已导出需要保留的 .bbl 文件，确认清空全部闪存",
+                        );
+                        ui.add_space(10.0);
                         let can_erase = self.erase_confirm_checked
                             && !fc.armed
                             && fc.flash.used_bytes > 0
                             && !self.action_in_flight;
-                        let eb = egui::Button::new(
-                            RichText::new(if fc.flash.used_bytes == 0 {
-                                "闪存已是空盘 (0 B)"
-                            } else {
-                                "开始擦除黑匣子闪存"
-                            })
-                            .strong()
-                            .color(Color32::WHITE),
-                        )
-                        .fill(if can_erase {
-                            Color32::from_rgb(165, 36, 42)
+                        let btn_lbl = if fc.flash.used_bytes == 0 {
+                            "闪存已是空盘 (0 B)"
                         } else {
-                            BG_CARD_ALT
-                        });
-                        if ui.add_enabled(can_erase, eb).clicked() {
+                            "清空闪存"
+                        };
+                        if ui
+                            .add_enabled_ui(can_erase, |ui| btn_danger(ui, btn_lbl))
+                            .inner
+                            .clicked()
+                        {
                             self.trigger_erase(&fc.port, ctx);
                         }
                     });
@@ -587,157 +630,199 @@ impl FcModalState {
             self.export_dest_dir = d.to_string();
         }
 
-        subcard_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                badge(ui, "飞控 U 盘已挂载", ACCENT_SKY, ACCENT_SKY_DIM);
-                ui.label(
-                    RichText::new(format!(
-                        "{} [{}]",
-                        msc.drive,
-                        if msc.volume_label.is_empty() {
-                            "BETAFLIGHT"
-                        } else {
-                            &msc.volume_label
-                        }
-                    ))
-                    .strong(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "有效日志 {} 个 · 跳过 {} 个",
-                            msc.files.len(),
-                            msc.skipped.len()
-                        ))
-                        .color(TEXT_MUTED)
-                        .size(12.0),
-                    );
+        // Mounted drive header (.dev)
+        Frame::new()
+            .fill(BG_2)
+            .corner_radius(CornerRadius::same(R_3))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        status_pill(ui, "已挂载", PillTone::Info);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let vol_lbl = if msc.volume_label.is_empty() {
+                                "BETAFLIGHT"
+                            } else {
+                                &msc.volume_label
+                            };
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(bold_text(format!("{} {vol_lbl}", msc.drive), FS_M, TX_1));
+                                ui.label(mono_text(
+                                    format!(
+                                        "飞控 U 盘模式 · 有效 {} 个 · 跳过 {} 个",
+                                        msc.files.len(),
+                                        msc.skipped.len()
+                                    ),
+                                    FS_S,
+                                    TX_2,
+                                ));
+                            });
+                        });
+                    });
                 });
             });
 
-            ui.add_space(8.0);
-            if msc.files.is_empty() {
-                ui.label(
-                    RichText::new(
-                        "U 盘中没有有效的 .bbl 日志文件（<20 KB 空壳与 btfl_all.bbl 已自动过滤）。",
-                    )
-                    .color(TEXT_SECONDARY),
-                );
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.small_button("全选").clicked() {
-                        self.selected_files = msc.files.iter().map(|f| f.name.clone()).collect();
-                    }
-                    if ui.small_button("清空勾选").clicked() {
-                        self.selected_files.clear();
-                    }
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        for f in &msc.files {
-                            let mut checked = self.selected_files.contains(&f.name);
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked {
-                                        self.selected_files.insert(f.name.clone());
-                                    } else {
-                                        self.selected_files.remove(&f.name);
-                                    }
-                                }
-                                ui.label(RichText::new(&f.name).strong().monospace());
-                                ui.label(
-                                    RichText::new(format_bytes(f.size))
-                                        .color(TEXT_SECONDARY)
-                                        .size(12.0),
-                                );
-                                if let Some(dur) = f.duration_s {
-                                    ui.label(
-                                        RichText::new(format_duration(dur))
-                                            .color(ACCENT_SKY)
-                                            .size(12.0),
-                                    );
-                                }
-                                if !f.start_time_str.is_empty() {
-                                    ui.label(
-                                        RichText::new(&f.start_time_str)
-                                            .color(TEXT_MUTED)
-                                            .size(12.0),
-                                    );
-                                }
-                            });
-                        }
-                    });
-            }
+        ui.add_space(10.0);
 
-            if !msc.skipped.is_empty() {
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("已自动过滤 {} 个无效/空壳文件", msc.skipped.len()))
-                        .color(TEXT_MUTED)
-                        .size(12.0),
+        if msc.files.is_empty() {
+            ui.label(
+                RichText::new(
+                    "U 盘中没有有效的 .bbl 日志文件（<20 KB 空壳与 btfl_all.bbl 已自动过滤）。",
                 )
+                .color(TX_2)
+                .size(FS_S),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                if btn_ghost(ui, "全选", true).clicked() {
+                    self.selected_files = msc.files.iter().map(|f| f.name.clone()).collect();
+                }
+                if btn_ghost(ui, "清空勾选", true).clicked() {
+                    self.selected_files.clear();
+                }
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
                 .show(ui, |ui| {
-                    for s in &msc.skipped {
-                        ui.label(
-                            RichText::new(format!(
-                                "• {} ({}) — {}",
-                                s.name,
-                                format_bytes(s.size),
-                                s.reason
-                            ))
-                            .color(TEXT_MUTED)
-                            .size(11.5),
-                        );
+                    for f in &msc.files {
+                        let mut checked = self.selected_files.contains(&f.name);
+                        Frame::new()
+                            .fill(BG_2)
+                            .corner_radius(CornerRadius::same(R_2))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let mut meta_parts = vec![format_bytes(f.size)];
+                                        if let Some(dur) = f.duration_s {
+                                            meta_parts.push(format_duration(dur));
+                                        }
+                                        if !f.start_time_str.is_empty() {
+                                            meta_parts.push(f.start_time_str.clone());
+                                        }
+                                        ui.label(mono_text(meta_parts.join(" · "), FS_S, TX_3));
+
+                                        ui.with_layout(
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                if accent_checkbox(ui, &mut checked, "").changed() {
+                                                    if checked {
+                                                        self.selected_files.insert(f.name.clone());
+                                                    } else {
+                                                        self.selected_files.remove(&f.name);
+                                                    }
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(mono_text(
+                                                        &f.name, FS_S, TX_1,
+                                                    ))
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            });
+                        ui.add_space(4.0);
                     }
                 });
-            }
+        }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("导出目录：").color(TEXT_SECONDARY));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.export_dest_dir)
-                        .desired_width(340.0)
-                        .hint_text("请选择电脑本地素材文件夹..."),
-                );
-                if ui.button("浏览...").clicked()
+        if !msc.skipped.is_empty() {
+            ui.add_space(4.0);
+            let arrow = if self.skipped_open { "▾" } else { "▸" };
+            if btn_ghost(
+                ui,
+                &format!("{arrow} 已自动过滤 {} 个无效/空壳文件", msc.skipped.len()),
+                true,
+            )
+            .clicked()
+            {
+                self.skipped_open = !self.skipped_open;
+            }
+            if self.skipped_open {
+                for s in &msc.skipped {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.add(
+                            egui::Label::new(mono_text(
+                                format!("{} ({}) — {}", s.name, format_bytes(s.size), s.reason),
+                                FS_XS,
+                                TX_3,
+                            ))
+                            .wrap(),
+                        );
+                    });
+                }
+            }
+        }
+
+        // Export target directory (.usb-dir)
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("导出到").color(TX_3).size(FS_S));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if btn_secondary(ui, "更改", true).clicked()
                     && let Some(dir) = rfd::FileDialog::new()
                         .set_title("选择黑匣子日志导出目录")
                         .pick_folder()
                 {
                     self.export_dest_dir = dir.to_string_lossy().to_string();
                 }
+                let avail_w = ui.available_width().max(120.0);
+                let te_id = ui.make_persistent_id("fc_export_dest_dir");
+                let has_focus = ui.memory(|m| m.has_focus(te_id));
+                Frame::new()
+                    .fill(BG_2)
+                    .stroke(if has_focus {
+                        Stroke::new(1.0, ACCENT)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(R_2))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.export_dest_dir)
+                                .id(te_id)
+                                .frame(Frame::NONE)
+                                .font(mono_font(FS_S))
+                                .text_color(TX_1)
+                                .hint_text(
+                                    RichText::new("请选择电脑本地素材文件夹...")
+                                        .color(TX_3)
+                                        .size(FS_S),
+                                )
+                                .desired_width((avail_w - 16.0).max(80.0)),
+                        );
+                    });
             });
+        });
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled_ui(!self.action_in_flight, |ui| {
+                    btn_secondary(ui, "安全弹出", true)
+                })
+                .inner
+                .clicked()
+            {
+                self.trigger_eject(&msc.drive, ctx);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_export = !self.selected_files.is_empty()
                     && !self.export_dest_dir.trim().is_empty()
                     && !self.action_in_flight;
-                let exp_btn = egui::Button::new(
-                    RichText::new(format!(
-                        "校验导出已勾选 ({}) 个日志",
-                        self.selected_files.len()
-                    ))
-                    .strong()
-                    .color(Color32::WHITE),
-                )
-                .fill(if can_export {
-                    ACCENT_SKY_DIM
-                } else {
-                    BG_CARD_ALT
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if can_export {
-                        ACCENT_SKY
-                    } else {
-                        BORDER_SUBTLE
-                    },
-                ));
-                if ui.add_enabled(can_export, exp_btn).clicked() {
+                let exp_lbl = format!("导出选中 ({})", self.selected_files.len());
+                if ui
+                    .add_enabled_ui(can_export, |ui| btn_primary(ui, &exp_lbl, false))
+                    .inner
+                    .clicked()
+                {
                     let chosen: Vec<String> = msc
                         .files
                         .iter()
@@ -751,11 +836,6 @@ impl FcModalState {
                         ctx,
                     );
                 }
-
-                let eject_btn = egui::Button::new("安全弹出 U 盘");
-                if ui.add_enabled(!self.action_in_flight, eject_btn).clicked() {
-                    self.trigger_eject(&msc.drive, ctx);
-                }
             });
         });
 
@@ -763,37 +843,43 @@ impl FcModalState {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!(
-                    "最近导出至 {}（共验证 {} 个文件）",
+                    "最近导出至 {}（共校验 {} 个文件）",
                     detail.dest_dir, detail.verified_count
                 ))
-                .color(TEXT_MUTED)
-                .size(12.0),
+                .color(TX_3)
+                .size(FS_XS),
             );
         }
     }
 
     fn render_erasing(&mut self, ui: &mut egui::Ui, erase: &fpv_fc::manager::EraseState) {
-        subcard_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new(format!("正在擦除板载黑匣子闪存 ({:.1}s)...", erase.elapsed_s))
-                        .size(14.5)
-                        .strong()
-                        .color(ACCENT_AMBER),
+        Frame::new()
+            .fill(BG_2)
+            .corner_radius(CornerRadius::same(R_3))
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(bold_text(
+                        format!("正在擦除板载黑匣子闪存 ({:.1}s)...", erase.elapsed_s),
+                        FS_M,
+                        WARN,
+                    ));
+                });
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(&erase.message).color(TX_1).size(FS_S)).wrap());
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "提示：16 MB SPI Flash（如 PY25Q128HA）全片擦除耗时常为 10–30 秒，期间串口短暂超时属正常现象，请耐心等待。",
+                        )
+                        .color(TX_3)
+                        .size(FS_S),
+                    )
+                    .wrap(),
                 );
             });
-            ui.add_space(8.0);
-            ui.label(RichText::new(&erase.message).color(TEXT_PRIMARY).size(12.5));
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "提示：16 MB SPI Flash（如 PY25Q128HA）全片擦除耗时常为 10–30 秒，期间串口短暂超时无响应属正常现象，请耐心等待直至完成。",
-                )
-                .color(TEXT_MUTED)
-                .size(12.0),
-            );
-        });
     }
 
     fn render_erase_terminal(
@@ -804,28 +890,23 @@ impl FcModalState {
         ok: bool,
     ) {
         let (fg, bg, title) = if ok {
-            (ACCENT_GREEN, ACCENT_GREEN_BG, "黑匣子闪存擦除完成")
+            (OK, OK_DIM, "黑匣子闪存擦除完成")
         } else {
-            (ACCENT_RED, ACCENT_RED_BG, "闪存擦除未完成")
+            (ERR, ERR_DIM, "闪存擦除未完成")
         };
-        Frame::new()
-            .fill(bg)
-            .stroke(Stroke::new(1.0, fg))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                ui.label(RichText::new(title).color(fg).size(14.5).strong());
-                ui.add_space(6.0);
-                let detail = erase.error.as_deref().unwrap_or(&erase.message);
-                ui.label(RichText::new(detail).color(TEXT_PRIMARY).size(12.5));
-                ui.add_space(10.0);
-                if ui.button("确认并返回飞控状态").clicked() {
-                    self.notice = None;
-                    self.erase_drawer_open = false;
-                    self.erase_confirm_checked = false;
-                    self.trigger_poll(true, ctx);
-                }
-            });
+        left_bar_frame(ui, fg, bg, R_3, Margin::same(14), |ui| {
+            ui.label(bold_text(title, FS_M, fg));
+            ui.add_space(6.0);
+            let detail = erase.error.as_deref().unwrap_or(&erase.message);
+            ui.add(egui::Label::new(RichText::new(detail).color(TX_1).size(FS_S)).wrap());
+            ui.add_space(10.0);
+            if btn_secondary(ui, "确认并返回飞控状态", false).clicked() {
+                self.notice = None;
+                self.erase_drawer_open = false;
+                self.erase_confirm_checked = false;
+                self.trigger_poll(true, ctx);
+            }
+        });
     }
 
     fn render_last_export_summary(
@@ -833,14 +914,17 @@ impl FcModalState {
         ui: &mut egui::Ui,
         le: &fpv_fc::manager::LastExportSummary,
     ) {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!(
-                "上次导出（{}）：{} 个文件已保存至 {}",
-                le.time_str, le.verified_count, le.dest_dir
-            ))
-            .color(TEXT_MUTED)
-            .size(11.5),
+        ui.add_space(10.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "上次导出（{}）：{} 个文件已保存至 {}",
+                    le.time_str, le.verified_count, le.dest_dir
+                ))
+                .color(TX_3)
+                .size(FS_XS),
+            )
+            .wrap(),
         );
     }
 
@@ -849,10 +933,7 @@ impl FcModalState {
             return;
         };
         self.action_in_flight = true;
-        self.notice = Some((
-            ACCENT_SKY,
-            format!("正在通知飞控 ({port}) 重启进入 U 盘模式..."),
-        ));
+        self.notice = Some((INFO, format!("正在通知飞控 ({port}) 重启进入 U 盘模式...")));
         let port_owned = port.to_string();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
@@ -876,7 +957,7 @@ impl FcModalState {
             return;
         };
         self.action_in_flight = true;
-        self.notice = Some((ACCENT_SKY, "正在拷贝并执行双 SHA-256 完整性校验...".into()));
+        self.notice = Some((INFO, "正在拷贝并执行双 SHA-256 完整性校验...".into()));
         let drive_owned = drive.to_string();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
@@ -893,7 +974,7 @@ impl FcModalState {
             return;
         };
         self.action_in_flight = true;
-        self.notice = Some((ACCENT_SKY, "正在锁定并安全弹出飞控 U 盘...".into()));
+        self.notice = Some((INFO, "正在锁定并安全弹出飞控 U 盘...".into()));
         let drive_owned = drive.to_string();
         let ctx_c = ctx.clone();
         thread::spawn(move || {
@@ -911,7 +992,7 @@ impl FcModalState {
             return;
         };
         self.action_in_flight = true;
-        self.notice = Some((ACCENT_AMBER, "正在向飞控发送闪存擦除指令...".into()));
+        self.notice = Some((WARN, "正在向飞控发送闪存擦除指令...".into()));
         let port_owned = port.to_string();
         let ctx_c = ctx.clone();
         thread::spawn(move || {

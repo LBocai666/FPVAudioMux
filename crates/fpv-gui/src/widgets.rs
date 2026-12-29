@@ -28,7 +28,6 @@ pub enum PillTone {
     Warn,
     Err,
     Info,
-    Muted,
 }
 
 impl PillTone {
@@ -38,7 +37,6 @@ impl PillTone {
             Self::Warn => (WARN, WARN_DIM),
             Self::Err => (ERR, ERR_DIM),
             Self::Info => (INFO, INFO_DIM),
-            Self::Muted => (TX_3, BG_3),
         }
     }
 }
@@ -190,29 +188,34 @@ pub fn mono_tag(ui: &mut egui::Ui, text: &str, accent: bool) -> Response {
     resp
 }
 
-fn custom_text_button(
-    ui: &mut egui::Ui,
-    text: &str,
+struct BtnSpec {
     height: f32,
     pad_x: f32,
     font_size: f32,
     bold: bool,
     min_w: f32,
-    (bg_idle, bg_hover, fg_idle, fg_hover): (Color32, Color32, Color32, Color32),
-) -> Response {
+    bg_idle: Color32,
+    bg_hover: Color32,
+    fg_idle: Color32,
+    fg_hover: Color32,
+}
+
+fn custom_text_button(ui: &mut egui::Ui, text: &str, spec: BtnSpec) -> Response {
     let enabled = ui.is_enabled();
-    let font = if bold {
-        bold_font(font_size)
+    let font = if spec.bold {
+        bold_font(spec.font_size)
     } else {
-        body_font(font_size)
+        body_font(spec.font_size)
     };
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg_idle);
-    let w = (galley.size().x + pad_x * 2.0).max(min_w);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, spec.fg_idle);
+    let w = (galley.size().x + spec.pad_x * 2.0).max(spec.min_w);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, spec.height), Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
-        let bg = if hovered { bg_hover } else { bg_idle };
-        let fg = if hovered { fg_hover } else { fg_idle };
+        let bg = if hovered { spec.bg_hover } else { spec.bg_idle };
+        let fg = if hovered { spec.fg_hover } else { spec.fg_idle };
         if bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, CornerRadius::same(R_2), bg);
         }
@@ -227,38 +230,56 @@ fn custom_text_button(
 }
 
 pub fn btn_primary(ui: &mut egui::Ui, text: &str, small: bool) -> Response {
-    let h = if small { 26.0 } else { 28.0 };
-    let px = if small { 10.0 } else { 12.0 };
     custom_text_button(
         ui,
         text,
-        h,
-        px,
-        FS_S,
-        true,
-        0.0,
-        (ACCENT, ACCENT_HI, ON_ACCENT, ON_ACCENT),
+        BtnSpec {
+            height: if small { 26.0 } else { 28.0 },
+            pad_x: if small { 10.0 } else { 12.0 },
+            font_size: FS_S,
+            bold: true,
+            min_w: 0.0,
+            bg_idle: ACCENT,
+            bg_hover: ACCENT_HI,
+            fg_idle: ON_ACCENT,
+            fg_hover: ON_ACCENT,
+        },
     )
 }
 
 pub fn btn_secondary(ui: &mut egui::Ui, text: &str, small: bool) -> Response {
-    let h = if small { 26.0 } else { 28.0 };
-    let px = if small { 10.0 } else { 12.0 };
-    custom_text_button(ui, text, h, px, FS_S, false, 0.0, (BG_3, BG_4, TX_1, TX_1))
-}
-
-pub fn btn_ghost(ui: &mut egui::Ui, text: &str, small: bool) -> Response {
-    let h = if small { 26.0 } else { 28.0 };
-    let px = if small { 10.0 } else { 12.0 };
     custom_text_button(
         ui,
         text,
-        h,
-        px,
-        FS_S,
-        false,
-        0.0,
-        (Color32::TRANSPARENT, BG_3, TX_2, TX_1),
+        BtnSpec {
+            height: if small { 26.0 } else { 28.0 },
+            pad_x: if small { 10.0 } else { 12.0 },
+            font_size: FS_S,
+            bold: false,
+            min_w: 0.0,
+            bg_idle: BG_3,
+            bg_hover: BG_4,
+            fg_idle: TX_1,
+            fg_hover: TX_1,
+        },
+    )
+}
+
+pub fn btn_ghost(ui: &mut egui::Ui, text: &str, small: bool) -> Response {
+    custom_text_button(
+        ui,
+        text,
+        BtnSpec {
+            height: if small { 26.0 } else { 28.0 },
+            pad_x: if small { 10.0 } else { 12.0 },
+            font_size: FS_S,
+            bold: false,
+            min_w: 0.0,
+            bg_idle: Color32::TRANSPARENT,
+            bg_hover: BG_3,
+            fg_idle: TX_2,
+            fg_hover: TX_1,
+        },
     )
 }
 
@@ -266,12 +287,17 @@ pub fn btn_danger(ui: &mut egui::Ui, text: &str) -> Response {
     custom_text_button(
         ui,
         text,
-        28.0,
-        12.0,
-        FS_S,
-        true,
-        0.0,
-        (ERR, Color32::from_rgb(245, 114, 100), ON_ERR, ON_ERR),
+        BtnSpec {
+            height: 28.0,
+            pad_x: 12.0,
+            font_size: FS_S,
+            bold: true,
+            min_w: 0.0,
+            bg_idle: ERR,
+            bg_hover: Color32::from_rgb(245, 114, 100),
+            fg_idle: ON_ERR,
+            fg_hover: ON_ERR,
+        },
     )
 }
 
@@ -279,12 +305,17 @@ pub fn btn_export_big(ui: &mut egui::Ui, text: &str, min_w: f32) -> Response {
     custom_text_button(
         ui,
         text,
-        40.0,
-        20.0,
-        14.0,
-        true,
-        min_w,
-        (ACCENT, ACCENT_HI, ON_ACCENT, ON_ACCENT),
+        BtnSpec {
+            height: 40.0,
+            pad_x: 20.0,
+            font_size: 14.0,
+            bold: true,
+            min_w,
+            bg_idle: ACCENT,
+            bg_hover: ACCENT_HI,
+            fg_idle: ON_ACCENT,
+            fg_hover: ON_ACCENT,
+        },
     )
 }
 
@@ -294,12 +325,17 @@ pub fn btn_primary_wide(ui: &mut egui::Ui, text: &str) -> Response {
     custom_text_button(
         ui,
         text,
-        32.0,
-        12.0,
-        FS_S,
-        true,
-        avail,
-        (ACCENT, ACCENT_HI, ON_ACCENT, ON_ACCENT),
+        BtnSpec {
+            height: 32.0,
+            pad_x: 12.0,
+            font_size: FS_S,
+            bold: true,
+            min_w: avail,
+            bg_idle: ACCENT,
+            bg_hover: ACCENT_HI,
+            fg_idle: ON_ACCENT,
+            fg_hover: ON_ACCENT,
+        },
     )
 }
 
