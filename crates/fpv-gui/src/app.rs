@@ -1605,7 +1605,18 @@ impl FpvAudioMuxApp {
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
-                            badge(ui, "v2.0 原生引擎", ACCENT_SKY, ACCENT_SKY_DIM);
+                            badge(
+                                ui,
+                                concat!(
+                                    "v",
+                                    env!("CARGO_PKG_VERSION_MAJOR"),
+                                    ".",
+                                    env!("CARGO_PKG_VERSION_MINOR"),
+                                    " 原生引擎",
+                                ),
+                                ACCENT_SKY,
+                                ACCENT_SKY_DIM,
+                            );
                         });
                         ui.label(
                             RichText::new(
