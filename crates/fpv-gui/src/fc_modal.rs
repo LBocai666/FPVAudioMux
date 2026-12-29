@@ -24,7 +24,7 @@ use crate::theme::{
     left_bar_frame, mono_font, mono_text,
 };
 use crate::widgets::{
-    PillTone, accent_checkbox, btn_danger, btn_ghost, btn_primary, btn_secondary,
+    PillTone, accent_checkbox, btn_danger, btn_ghost, btn_primary, btn_secondary, disclosure_link,
     icon_close_button, progress_bar, status_pill,
 };
 
@@ -256,26 +256,19 @@ impl FcModalState {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
 
-        // Full-screen warm dark scrim blocking clicks to main workbench
         let screen = ctx.content_rect();
-        egui::Area::new(egui::Id::unique("fc_modal_scrim"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().rect_filled(screen, 0.0, SCRIM);
-            });
-
         let modal_w = (screen.width() - 40.0).clamp(360.0, 560.0);
-        let max_modal_h = (screen.height() - 56.0).max(240.0);
+        let max_modal_h = (screen.height() - 110.0).max(220.0);
         let mut close_req = false;
 
-        egui::Window::new("飞控黑匣子弹窗")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(modal_w, 0.0))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        let modal_id = egui::Id::unique("fc_blackbox_modal");
+        let modal_resp = egui::Modal::new(modal_id)
+            .area(
+                egui::Modal::default_area(modal_id)
+                    .default_size(Vec2::new(modal_w, (screen.height() - 32.0).max(260.0)))
+                    .fade_in(false),
+            )
+            .backdrop_color(SCRIM)
             .frame(
                 Frame::new()
                     .fill(BG_1)
@@ -284,6 +277,7 @@ impl FcModalState {
                     .inner_margin(Margin::same(20)),
             )
             .show(ctx, |ui| {
+                ui.set_width((modal_w - 40.0).max(320.0));
                 // Header row
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -381,7 +375,10 @@ impl FcModalState {
                     });
             });
 
-        if close_req || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if close_req
+            || modal_resp.response.should_close()
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             self.close();
         }
         action
@@ -556,11 +553,11 @@ impl FcModalState {
         if fc.flash.supported {
             ui.add_space(12.0);
             let hdr_txt = if self.erase_drawer_open {
-                "▾ 收起闪存擦除区"
+                "收起闪存擦除区"
             } else {
-                "▸ 清空板载黑匣子闪存（需二次确认）"
+                "清空板载黑匣子闪存（需二次确认）"
             };
-            if btn_ghost(ui, hdr_txt, true).clicked() {
+            if disclosure_link(ui, hdr_txt, self.erase_drawer_open, TX_2).clicked() {
                 self.erase_drawer_open = !self.erase_drawer_open;
                 self.erase_confirm_checked = false;
             }
@@ -732,11 +729,11 @@ impl FcModalState {
 
         if !msc.skipped.is_empty() {
             ui.add_space(4.0);
-            let arrow = if self.skipped_open { "▾" } else { "▸" };
-            if btn_ghost(
+            if disclosure_link(
                 ui,
-                &format!("{arrow} 已自动过滤 {} 个无效/空壳文件", msc.skipped.len()),
-                true,
+                &format!("已自动过滤 {} 个无效/空壳文件", msc.skipped.len()),
+                self.skipped_open,
+                TX_3,
             )
             .clicked()
             {
@@ -1003,5 +1000,304 @@ impl FcModalState {
             let _ = tx.send(FcBgResult::StartErase(res));
             ctx_c.request_repaint();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Pos2, Rect};
+    use fpv_fc::manager::{EraseState, EraseStatus, LastExportSummary};
+    use fpv_fc::msc::{MscDriveInfo, MscFileEntry, MscSkippedEntry};
+    use fpv_fc::msp::DataflashSummary;
+    use fpv_fc::serial::{BusyPortInfo, FcInfo};
+
+    fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+            }
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn make_last_export() -> LastExportSummary {
+        LastExportSummary {
+            time_str: "14:22".into(),
+            dest_dir: r"H:\近期耍起\bbl".into(),
+            copied_count: 2,
+            renamed_count: 0,
+            skipped_count: 1,
+            verified_count: 2,
+            files: vec!["btfl_001.bbl".into(), "btfl_002.bbl".into()],
+        }
+    }
+
+    fn make_fc_info(armed: bool) -> FcInfo {
+        FcInfo {
+            port: "COM5".into(),
+            fc_variant: "BTFL".into(),
+            api_version: "1.46".into(),
+            fc_version: "4.5.1".into(),
+            board_id: "JHEF".into(),
+            target_name: "JHEF405PRO".into(),
+            board_name: "JHEF405PRO".into(),
+            craft_name: "Pavo20".into(),
+            armed,
+            flash: DataflashSummary {
+                ready: true,
+                supported: true,
+                sectors: 256,
+                total_bytes: 16 * 1024 * 1024,
+                used_bytes: 11 * 1024 * 1024,
+                used_pct: 68.8,
+            },
+        }
+    }
+
+    #[test]
+    fn headless_egui_fc_modal_all_7_states_render_cleanly() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(840.0, 620.0));
+        let render_state = |modal: &mut FcModalState| -> Vec<(String, Rect)> {
+            let ctx = egui::Context::default();
+            crate::theme::configure_fonts_and_style(&ctx);
+            let mut texts = Vec::new();
+            for frame in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(viewport),
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |_| {});
+                    modal.show(ui.ctx(), Some(r"H:\近期耍起\bbl"));
+                });
+                if frame == 1 {
+                    for c in &out.shapes {
+                        collect_texts(&c.shape, &mut texts);
+                    }
+                }
+                out.textures_delta.clear();
+            }
+            texts
+        };
+
+        let mut modal = FcModalState::default();
+        assert_eq!(modal.status_dot_color(), TX_3);
+        modal.open = true;
+
+        // 1. Idle
+        modal.status = FcStatus::Idle {
+            last_export: Some(make_last_export()),
+        };
+        let t1 = render_state(&mut modal);
+        assert!(
+            t1.iter()
+                .any(|(s, _)| s.contains("未检测到 Betaflight 飞控"))
+        );
+        assert!(t1.iter().any(|(s, _)| s.contains("安全白名单")));
+        assert!(t1.iter().any(|(s, _)| s.contains("上次导出")));
+
+        // 2. Busy
+        modal.status = FcStatus::Busy {
+            busy_ports: vec![BusyPortInfo {
+                port: "COM5".into(),
+                desc: "STM32 VCP".into(),
+                reason: "Access denied".into(),
+            }],
+            message: "COM5 正在被 Betaflight 地面站占用".into(),
+            last_export: None,
+        };
+        assert_eq!(modal.status_dot_color(), WARN);
+        let t2 = render_state(&mut modal);
+        assert!(t2.iter().any(|(s, _)| s.contains("串口被占用")));
+
+        // 3a. FcConnected (disarmed + erase drawer open, unchecked vs checked)
+        modal.status = FcStatus::FcConnected {
+            fc: make_fc_info(false),
+            last_export: None,
+        };
+        assert_eq!(modal.status_dot_color(), OK);
+        modal.erase_drawer_open = true;
+        modal.erase_confirm_checked = false;
+        let t3a = render_state(&mut modal);
+        assert!(t3a.iter().any(|(s, _)| s.contains("已连接 · 未解锁")));
+        assert!(t3a.iter().any(|(s, _)| s.contains("清空闪存")));
+
+        // 3b. FcConnected (armed safety intercept)
+        modal.status = FcStatus::FcConnected {
+            fc: make_fc_info(true),
+            last_export: None,
+        };
+        assert_eq!(modal.status_dot_color(), ERR);
+        let t3b = render_state(&mut modal);
+        assert!(t3b.iter().any(|(s, _)| s.contains("安全拦截")));
+
+        // 4. MscMounted
+        modal.status = FcStatus::MscMounted {
+            msc: MscDriveInfo {
+                drive: r"G:\".into(),
+                volume_label: "BTFL_ONBOARD".into(),
+                total_bytes: 16 * 1024 * 1024,
+                free_bytes: 14 * 1024 * 1024,
+                files: vec![MscFileEntry {
+                    name: "btfl_001.bbl".into(),
+                    size: 1_153_024,
+                    start_ts: None,
+                    has_header_ts: false,
+                    start_time_str: "16:22".into(),
+                    duration_s: Some(180.5),
+                }],
+                skipped: vec![MscSkippedEntry {
+                    name: "btfl_all.bbl".into(),
+                    size: 4096,
+                    reason: "汇总占位文件".into(),
+                }],
+            },
+            last_export: None,
+        };
+        modal.known_msc_drive = r"G:\".into();
+        modal.selected_files.insert("btfl_001.bbl".into());
+        assert_eq!(modal.status_dot_color(), INFO);
+        let t4 = render_state(&mut modal);
+        assert!(t4.iter().any(|(s, _)| s.contains("已挂载")));
+        assert!(t4.iter().any(|(s, _)| s.contains("btfl_001.bbl")));
+        assert!(t4.iter().any(|(s, _)| s.contains("导出选中 (1)")));
+
+        // 5. Erasing
+        modal.status = FcStatus::Erasing {
+            erase: EraseState {
+                status: EraseStatus::Erasing,
+                port: "COM5".into(),
+                total_bytes: 16 * 1024 * 1024,
+                initial_used_bytes: 11 * 1024 * 1024,
+                current_used_bytes: 5 * 1024 * 1024,
+                ready: false,
+                elapsed_s: 12.4,
+                poll_count: 5,
+                message: "等待闪存擦除完毕...".into(),
+                error: None,
+            },
+            last_export: None,
+        };
+        assert_eq!(modal.status_dot_color(), WARN);
+        let t5 = render_state(&mut modal);
+        assert!(t5.iter().any(|(s, _)| s.contains("正在擦除板载黑匣子闪存")));
+
+        // 6. EraseDone
+        modal.status = FcStatus::EraseDone {
+            erase: EraseState {
+                status: EraseStatus::Done,
+                message: "闪存已全部清空".into(),
+                ..Default::default()
+            },
+            last_export: None,
+        };
+        assert_eq!(modal.status_dot_color(), OK);
+        let t6 = render_state(&mut modal);
+        assert!(t6.iter().any(|(s, _)| s.contains("黑匣子闪存擦除完成")));
+
+        // 7. EraseError
+        modal.status = FcStatus::EraseError {
+            erase: EraseState {
+                status: EraseStatus::Error,
+                message: "擦除超时".into(),
+                error: Some("串口断开".into()),
+                ..Default::default()
+            },
+            last_export: None,
+        };
+        assert_eq!(modal.status_dot_color(), ERR);
+        let t7 = render_state(&mut modal);
+        assert!(t7.iter().any(|(s, _)| s.contains("闪存擦除未完成")));
+
+        // Ensure no text escaped the 840x620 viewport
+        for texts in [t1, t2, t3a, t3b, t4, t5, t6, t7] {
+            for (s, r) in texts {
+                assert!(
+                    r.left() >= viewport.left() - 1.0 && r.right() <= viewport.right() + 1.0,
+                    "fc_modal text '{s}' overflowed 840px viewport: {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fc_modal_erase_button_stays_disabled_until_confirmed() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts_and_style(&ctx);
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(840.0, 620.0));
+        let mut modal = FcModalState {
+            open: true,
+            erase_drawer_open: true,
+            erase_confirm_checked: false,
+            status: FcStatus::FcConnected {
+                fc: make_fc_info(false),
+                last_export: None,
+            },
+            ..Default::default()
+        };
+
+        let find_erase_rect = |ctx: &egui::Context, modal: &mut FcModalState| -> Rect {
+            let mut found = Rect::NOTHING;
+            for frame in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        time: Some(frame as f64 * 0.016),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |_| {});
+                        modal.show(ui.ctx(), None);
+                    },
+                );
+                if frame == 1 {
+                    let mut texts = Vec::new();
+                    for c in &out.shapes {
+                        collect_texts(&c.shape, &mut texts);
+                    }
+                    if let Some((_, r)) = texts.into_iter().find(|(s, _)| s == "清空闪存") {
+                        found = r;
+                    }
+                }
+                out.textures_delta.clear();
+            }
+            found
+        };
+
+        let btn_rect = find_erase_rect(&ctx, &mut modal);
+        assert!(btn_rect.width() > 20.0);
+
+        // Click erase button while unchecked -> must NOT start action_in_flight
+        let click = |t: f64, pressed: bool| egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(t),
+            events: vec![
+                egui::Event::PointerMoved(btn_rect.center()),
+                egui::Event::PointerButton {
+                    pos: btn_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(click(0.1, true), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+            modal.show(ui.ctx(), None);
+        });
+        let _ = ctx.run_ui(click(0.12, false), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+            modal.show(ui.ctx(), None);
+        });
+        assert!(!modal.action_in_flight);
+        assert!(!modal.erase_confirm_checked);
     }
 }

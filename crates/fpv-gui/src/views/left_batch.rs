@@ -14,8 +14,9 @@ use crate::theme::{
     format_duration, left_bar_frame, mono_font, mono_text, slot_frame,
 };
 use crate::widgets::{
-    PillTone, accent_checkbox, btn_ghost, btn_primary_wide, btn_secondary, icon_close_button,
-    mono_tag, progress_bar, section_header, segmented_control, status_pill,
+    PillTone, accent_checkbox, btn_ghost, btn_primary_wide, btn_secondary, btn_secondary_enabled,
+    disclosure_link, icon_close_button, mono_tag, progress_bar, section_header, segmented_control,
+    status_pill,
 };
 
 impl FpvAudioMuxApp {
@@ -26,30 +27,41 @@ impl FpvAudioMuxApp {
             || self.preview_in_flight
             || self.single_match_running;
 
-        // Top header + route switcher
+        // Top header + route switcher (stack cleanly below 360px instead of nesting RTL in wrapped)
         let mut route_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            section_header(ui, "批量目录", "");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(!busy_batch, |ui| {
-                    if let Some(next_route) = segmented_control(
-                        ui,
-                        BG_0,
-                        &[
-                            (RouteMode::Bbl, "BBL 黑匣子"),
-                            (RouteMode::Log, "LOG 遥控日志"),
-                            (RouteMode::Both, "双轨"),
-                        ],
-                        self.config.route_mode,
-                        false,
-                    ) {
-                        self.config.route_mode = next_route;
-                        route_changed = true;
-                    }
+        let opts = [
+            (RouteMode::Bbl, "BBL 黑匣子"),
+            (RouteMode::Log, "LOG 遥控日志"),
+            (RouteMode::Both, "双轨"),
+        ];
+        if ui.available_width() >= 360.0 {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(!busy_batch, |ui| {
+                        if let Some(next_route) =
+                            segmented_control(ui, BG_0, &opts, self.config.route_mode, false)
+                        {
+                            self.config.route_mode = next_route;
+                            route_changed = true;
+                        }
+                    });
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        section_header(ui, "批量目录", "");
+                    });
                 });
             });
-        });
+        } else {
+            section_header(ui, "批量目录", "");
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!busy_batch, |ui| {
+                if let Some(next_route) =
+                    segmented_control(ui, BG_0, &opts, self.config.route_mode, false)
+                {
+                    self.config.route_mode = next_route;
+                    route_changed = true;
+                }
+            });
+        }
         if route_changed {
             self.mark_audio_params_changed();
             self.on_batch_route_mode_changed(ctx);
@@ -250,10 +262,11 @@ impl FpvAudioMuxApp {
 
         ui.add_space(12.0);
 
-        // Toolbar (wraps cleanly at 840px)
+        // Toolbar (explicit two-row stack below 480px; never wraps nested add_enabled_ui)
         let mut select_all = false;
         let mut select_none = false;
         let mut refine_req: Option<bool> = None;
+        let stack_toolbar = ui.available_width() < 480.0;
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
@@ -269,13 +282,11 @@ impl FpvAudioMuxApp {
                 TX_2,
             ));
 
-            if !self.batch_gyro_running && pair_count > 0 {
+            if !stack_toolbar && !self.batch_gyro_running && pair_count > 0 {
                 let can_gyro = !busy_batch;
                 if uncertain_n > 0 {
                     let lbl = format!("陀螺仪精配未确定项 ({uncertain_n})");
-                    if ui
-                        .add_enabled_ui(can_gyro, |ui| btn_secondary(ui, &lbl, true))
-                        .inner
+                    if btn_secondary_enabled(ui, &lbl, true, can_gyro)
                         .on_hover_text(
                             "对未匹配或待核对视频读取 O4 陀螺仪并做 3D 指纹精配（1 对 1 全局最优）",
                         )
@@ -284,9 +295,7 @@ impl FpvAudioMuxApp {
                         refine_req = Some(false);
                     }
                 }
-                if ui
-                    .add_enabled_ui(can_gyro, |ui| btn_secondary(ui, "全量核验", true))
-                    .inner
+                if btn_secondary_enabled(ui, "全量核验", true, can_gyro)
                     .on_hover_text("用 3D 陀螺仪指纹重新核验列表内全部视频与日志配对")
                     .clicked()
                 {
@@ -294,6 +303,30 @@ impl FpvAudioMuxApp {
                 }
             }
         });
+        if stack_toolbar && !self.batch_gyro_running && pair_count > 0 {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                let can_gyro = !busy_batch;
+                if uncertain_n > 0 {
+                    let lbl = format!("陀螺仪精配未确定项 ({uncertain_n})");
+                    if btn_secondary_enabled(ui, &lbl, true, can_gyro)
+                        .on_hover_text(
+                            "对未匹配或待核对视频读取 O4 陀螺仪并做 3D 指纹精配（1 对 1 全局最优）",
+                        )
+                        .clicked()
+                    {
+                        refine_req = Some(false);
+                    }
+                }
+                if btn_secondary_enabled(ui, "全量核验", true, can_gyro)
+                    .on_hover_text("用 3D 陀螺仪指纹重新核验列表内全部视频与日志配对")
+                    .clicked()
+                {
+                    refine_req = Some(true);
+                }
+            });
+        }
 
         if self.batch_gyro_running {
             ui.add_space(6.0);
@@ -367,8 +400,11 @@ impl FpvAudioMuxApp {
                     let is_preview_sel = self.batch_preview_idx == idx;
                     let draw_row = |ui: &mut egui::Ui| {
                         // Row 1: checkbox + status pill + truncated filename + [merged tag] + size/dur
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let row_w = ui.available_width().max(120.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 22.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
                                 ui.label(mono_text(
                                     format!(
                                         "{} · {}",
@@ -424,8 +460,8 @@ impl FpvAudioMuxApp {
                                     )
                                     .on_hover_text(format!("{}\n{}", pair.video.name, pair.note));
                                 });
-                            });
-                        });
+                            },
+                        );
 
                         ui.add_space(6.0);
 
@@ -434,6 +470,11 @@ impl FpvAudioMuxApp {
                             ui.add_space(24.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                let combo_w = if ui.available_width() < 410.0 {
+                                    135.0
+                                } else {
+                                    150.0
+                                };
                                 if matches!(route_mode, RouteMode::Bbl | RouteMode::Both) {
                                     ui.label(RichText::new("BBL").color(TX_3).size(FS_XS));
                                     let cur_bbl = pair
@@ -449,7 +490,7 @@ impl FpvAudioMuxApp {
                                         .unwrap_or_else(|| "— 未找到 —".into());
                                     egui::ComboBox::from_id_salt(("batch_bbl", idx))
                                         .selected_text(mono_text(cur_bbl, FS_S, TX_1))
-                                        .width(150.0)
+                                        .width(combo_w)
                                         .truncate()
                                         .show_ui(ui, |ui| {
                                             if ui
@@ -506,7 +547,7 @@ impl FpvAudioMuxApp {
                                         .unwrap_or_else(|| "— 未找到 —".into());
                                     egui::ComboBox::from_id_salt(("batch_log", idx))
                                         .selected_text(mono_text(cur_log, FS_S, TX_1))
-                                        .width(150.0)
+                                        .width(combo_w)
                                         .truncate()
                                         .show_ui(ui, |ui| {
                                             if ui
@@ -608,22 +649,13 @@ impl FpvAudioMuxApp {
             && let Some(ref scan) = self.batch_scan
         {
             ui.add_space(2.0);
-            let arrow = if self.batch_skipped_open {
-                "▾"
-            } else {
-                "▸"
-            };
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(format!("{arrow} 已自动过滤 {skipped_total} 个文件"))
-                            .color(TX_3)
-                            .size(FS_S),
-                    )
-                    .frame(false),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
+            if disclosure_link(
+                ui,
+                &format!("已自动过滤 {skipped_total} 个文件"),
+                self.batch_skipped_open,
+                TX_3,
+            )
+            .clicked()
             {
                 self.batch_skipped_open = !self.batch_skipped_open;
             }

@@ -8,7 +8,7 @@ use crate::app::FpvAudioMuxApp;
 use crate::helpers::{ToastMessage, launch_gyroflow, reveal_in_explorer};
 use crate::theme::{
     BG_2, ERR, ERR_DIM, FS_S, FS_XS, OK, OK_DIM, R_3, TX_1, TX_2, TX_3, WARN_DIM, format_bytes,
-    left_bar_frame, mono_text,
+    left_bar_frame, mono_font, mono_text,
 };
 use crate::widgets::{btn_ghost, btn_secondary, mono_tag, section_header};
 
@@ -144,9 +144,25 @@ impl FpvAudioMuxApp {
 }
 
 fn metric_kv(ui: &mut egui::Ui, key: &str, val: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(mono_text(key, FS_S, TX_3));
-        ui.label(mono_text(val, FS_S, TX_2));
-    });
+    let mut job = egui::text::LayoutJob::default();
+    let font = mono_font(FS_S);
+    job.append(
+        key,
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: TX_3,
+            ..Default::default()
+        },
+    );
+    job.append(
+        val,
+        5.0,
+        egui::TextFormat {
+            font_id: font,
+            color: TX_2,
+            ..Default::default()
+        },
+    );
+    ui.label(job);
 }

@@ -17,8 +17,8 @@ use crate::theme::{
     bold_text, format_bytes, format_duration, mono_text, slot_frame,
 };
 use crate::widgets::{
-    PillTone, btn_ghost, btn_primary, btn_secondary, dashed_drop_zone, icon_close_button, mono_tag,
-    progress_bar, section_header, segmented_control, status_pill,
+    PillTone, btn_ghost, btn_ghost_chevron, btn_primary, btn_secondary, dashed_drop_zone,
+    icon_close_button, mono_tag, progress_bar, section_header, segmented_control, status_pill,
 };
 
 struct LogSlotAction {
@@ -71,15 +71,15 @@ impl FpvAudioMuxApp {
                     .size(FS_S),
             );
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            centered_row(ui, 184.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 for tag in [".MP4", ".bbl", ".log", "目录"] {
                     mono_tag(ui, tag, false);
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            centered_row(ui, 168.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if btn_primary(ui, "选择视频", false).clicked() {
                     let mut dlg = rfd::FileDialog::new()
                         .set_title("选择 DJI O3/O4 天空端原片（可多选 >4GB 分段）")
@@ -97,8 +97,8 @@ impl FpvAudioMuxApp {
                     action_pick_dir = dlg.pick_folder();
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            centered_row(ui, 152.0, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if btn_ghost(ui, "选择 .bbl", true).clicked() {
                     let mut dlg = rfd::FileDialog::new()
                         .set_title("选择 Betaflight 黑匣子日志")
@@ -600,13 +600,10 @@ fn render_log_slot<'a, T>(
             }
 
             if !candidates.is_empty() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let arrow = if *candidates_open { "▴" } else { "▾" };
-                    let lbl = format!("候选 {} {arrow}", candidates.len());
-                    if btn_ghost(ui, &lbl, true).clicked() {
-                        *candidates_open = !*candidates_open;
-                    }
-                });
+                let lbl = format!("候选 {}", candidates.len());
+                if btn_ghost_chevron(ui, &lbl, *candidates_open, false).clicked() {
+                    *candidates_open = !*candidates_open;
+                }
             }
         });
 
@@ -705,4 +702,14 @@ fn render_log_slot<'a, T>(
     });
 
     act
+}
+
+fn centered_row(ui: &mut egui::Ui, approx_content_w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let pad = ((ui.available_width() - approx_content_w) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        if pad > 0.0 {
+            ui.add_space(pad);
+        }
+        add(ui);
+    });
 }

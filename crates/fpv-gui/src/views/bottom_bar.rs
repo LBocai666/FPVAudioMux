@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Frame, Layout, Margin, RichText};
 
 use crate::app::{AppMode, FpvAudioMuxApp};
 use crate::theme::{BG_0, BG_1, FS_S, TX_2, TX_3, mono_text};
-use crate::widgets::{btn_danger, btn_export_big, btn_ghost, progress_bar};
+use crate::widgets::{btn_danger, btn_export_big, btn_ghost_chevron, progress_bar};
 
 impl FpvAudioMuxApp {
     pub(crate) fn render_log_drawer(&self, ui: &mut egui::Ui) {
@@ -85,14 +85,12 @@ impl FpvAudioMuxApp {
 
                     // Reserve right-side log toggle first so middle progress area flexes cleanly
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let log_lbl = if self.job_logs_open {
-                            "日志 ▾".to_string()
-                        } else if !self.job_logs.is_empty() {
-                            format!("日志 ({}) ▴", self.job_logs.len())
+                        let log_lbl = if !self.job_logs_open && !self.job_logs.is_empty() {
+                            format!("日志 ({})", self.job_logs.len())
                         } else {
-                            "日志 ▴".to_string()
+                            "日志".to_string()
                         };
-                        if btn_ghost(ui, &log_lbl, true).clicked() {
+                        if btn_ghost_chevron(ui, &log_lbl, self.job_logs_open, true).clicked() {
                             self.job_logs_open = !self.job_logs_open;
                         }
 

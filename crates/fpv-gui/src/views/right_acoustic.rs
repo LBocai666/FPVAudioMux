@@ -17,12 +17,12 @@ use crate::helpers::{
     short_slider_hint, short_style_label,
 };
 use crate::theme::{
-    ACCENT, ACCENT_DIM, BG_1, BG_2, BG_3, FS_M, FS_S, FS_XS, OK, R_1, R_2, R_4, R_5, TX_1, TX_2,
-    TX_3, WARN, WARN_DIM, bold_font, bold_text, mono_font, mono_text,
+    ACCENT, ACCENT_DIM, BG_1, BG_2, BG_3, FS_M, FS_S, FS_XS, OK, R_2, R_4, R_5, TX_1, TX_2, TX_3,
+    WARN, WARN_DIM, bold_font, bold_text, mono_font, mono_text,
 };
 use crate::widgets::{
     accent_checkbox, accent_slider, btn_ghost, btn_secondary, custom_preset_chip, drawer_header,
-    play_circle_button, prop_drone_tile, section_header, segmented_control, style_chip,
+    mono_tag, play_circle_button, prop_drone_tile, section_header, segmented_control, style_chip,
     toggle_switch, waveform_view,
 };
 
@@ -150,58 +150,12 @@ impl FpvAudioMuxApp {
             .corner_radius(CornerRadius::same(R_5))
             .inner_margin(Margin::symmetric(16, 14))
             .show(ui, |ui| {
-                // Header row: Play circle + title/subtitle + Space badge + (Both source seg) + Volume
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-                    let playing = self.player.is_playing();
-                    let play_resp =
-                        play_circle_button(ui, playing).on_hover_text(if self.player.has_track() {
-                            "播放 / 暂停 (Space)"
-                        } else {
-                            "生成并播放 20s 活跃段试听 (Space)"
-                        });
-                    if play_resp.clicked() {
-                        if self.player.has_track() {
-                            self.player.toggle_play_pause();
-                        } else if can_preview {
-                            self.trigger_preview(false, ctx);
-                        }
-                    }
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(bold_text("即时试听", FS_M, TX_1));
-                        let sub = if self.preview_in_flight {
-                            if self.preview_full_mode {
-                                "正在渲染整片试听…".into()
-                            } else {
-                                "正在渲染 20s 活跃段…".into()
-                            }
-                        } else if let Some(ref out) = self.preview_output {
-                            if out.is_partial {
-                                format!(
-                                    "活跃段 {} – {}",
-                                    format_timecode_mmss(out.start_s),
-                                    format_timecode_mmss(out.end_s)
-                                )
-                            } else {
-                                format!("整片 {}", format_timecode_tenths(out.duration_s))
-                            }
-                        } else {
-                            "点击下方按钮生成波形试听".into()
-                        };
-                        ui.label(RichText::new(sub).color(TX_3).size(FS_S));
-                    });
-
-                    Frame::new()
-                        .fill(BG_3)
-                        .corner_radius(CornerRadius::same(R_1))
-                        .inner_margin(Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(mono_text("Space", FS_XS, TX_3));
-                        });
-
+                // Header row: cleanly separated left group + right volume (no horizontal_wrapped + RTL nesting)
+                let card_w = ui.available_width();
+                let dual_in_header = self.config.route_mode == RouteMode::Both && card_w >= 470.0;
+                ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let mut vol = self.player.volume() as f64;
                         let vol_w = if narrow { 72.0 } else { 90.0 };
                         let vol_out = accent_slider(ui, &mut vol, 0.0..=1.0, 0.01, vol_w);
@@ -213,7 +167,7 @@ impl FpvAudioMuxApp {
                             .on_hover_text("试听监控音量（不影响成片输出响度）");
                         ui.label(RichText::new("音量").color(TX_3).size(FS_S));
 
-                        if self.config.route_mode == RouteMode::Both
+                        if dual_in_header
                             && let Some(src) = segmented_control(
                                 ui,
                                 BG_1,
@@ -228,8 +182,79 @@ impl FpvAudioMuxApp {
                             self.preview_source_both = src;
                             self.preview_stale = self.preview_output.is_some();
                         }
+
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let playing = self.player.is_playing();
+                            let play_resp = play_circle_button(ui, playing).on_hover_text(
+                                if self.player.has_track() {
+                                    "播放 / 暂停 (Space)"
+                                } else {
+                                    "生成并播放 20s 活跃段试听 (Space)"
+                                },
+                            );
+                            if play_resp.clicked() {
+                                if self.player.has_track() {
+                                    self.player.toggle_play_pause();
+                                } else if can_preview {
+                                    self.trigger_preview(false, ctx);
+                                }
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(bold_text("即时试听", FS_M, TX_1));
+                                let sub = if self.preview_in_flight {
+                                    if self.preview_full_mode {
+                                        "正在渲染整片试听…".into()
+                                    } else {
+                                        "正在渲染 20s 活跃段…".into()
+                                    }
+                                } else if let Some(ref out) = self.preview_output {
+                                    if out.is_partial {
+                                        format!(
+                                            "活跃段 {} – {}",
+                                            format_timecode_mmss(out.start_s),
+                                            format_timecode_mmss(out.end_s)
+                                        )
+                                    } else {
+                                        format!("整片 {}", format_timecode_tenths(out.duration_s))
+                                    }
+                                } else {
+                                    "点击下方按钮生成波形试听".into()
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(sub).color(TX_3).size(FS_S))
+                                        .truncate(),
+                                );
+                            });
+
+                            if !narrow {
+                                mono_tag(ui, "Space", false);
+                            }
+                        });
                     });
                 });
+
+                if self.config.route_mode == RouteMode::Both && !dual_in_header {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("试听音源").color(TX_3).size(FS_S));
+                        if let Some(src) = segmented_control(
+                            ui,
+                            BG_1,
+                            &[
+                                (PreviewSource::Bbl, "BBL 源"),
+                                (PreviewSource::Log, "LOG 源"),
+                            ],
+                            self.preview_source_both,
+                            false,
+                        ) {
+                            self.preview_source_both = src;
+                            self.preview_stale = self.preview_output.is_some();
+                        }
+                    });
+                }
 
                 ui.add_space(12.0);
 
@@ -359,7 +384,7 @@ impl FpvAudioMuxApp {
                     ui.add_space(10.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(16.0, 4.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
                         let (src_lbl, src_col) = match out.source_kind {
                             PreviewSource::Bbl => ("BBL 物理合成", OK),
                             PreviewSource::Log if out.o4_fused => ("陀螺仪 + 油门", OK),
@@ -605,70 +630,61 @@ impl FpvAudioMuxApp {
                         }
 
                         ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let mut save_preset_req = false;
+                        if two_cols {
+                            ui.horizontal(|ui| {
+                                if btn_ghost(ui, "恢复默认", true).clicked() {
+                                    self.config.reset_current_style();
+                                    self.mark_audio_params_changed();
+                                    self.toast = Some(ToastMessage::info("9 项已恢复当前风格默认"));
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if btn_secondary(ui, "保存为自定义预设", true).clicked()
+                                    {
+                                        save_preset_req = true;
+                                    }
+                                    if preset_name_input(ui, &mut self.new_preset_name, 170.0) {
+                                        save_preset_req = true;
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if preset_name_input(
+                                    ui,
+                                    &mut self.new_preset_name,
+                                    (inner_w - 140.0).max(110.0),
+                                ) {
+                                    save_preset_req = true;
+                                }
+                                if btn_secondary(ui, "保存为自定义预设", true).clicked() {
+                                    save_preset_req = true;
+                                }
+                            });
+                            ui.add_space(6.0);
                             if btn_ghost(ui, "恢复默认", true).clicked() {
                                 self.config.reset_current_style();
                                 self.mark_audio_params_changed();
                                 self.toast = Some(ToastMessage::info("9 项已恢复当前风格默认"));
                             }
+                        }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let save_clicked =
-                                    btn_secondary(ui, "保存为自定义预设", true).clicked();
-
-                                let te_id = ui.make_persistent_id("new_preset_name_input");
-                                let has_focus = ui.memory(|m| m.has_focus(te_id));
-                                let stroke = if has_focus {
-                                    Stroke::new(1.0, ACCENT)
-                                } else {
-                                    Stroke::NONE
-                                };
-                                let te_resp = Frame::new()
-                                    .fill(BG_1)
-                                    .stroke(stroke)
-                                    .corner_radius(CornerRadius::same(R_2))
-                                    .inner_margin(Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.new_preset_name)
-                                                .id(te_id)
-                                                .frame(Frame::NONE)
-                                                .font(egui::FontId::proportional(FS_S))
-                                                .text_color(TX_1)
-                                                .hint_text(
-                                                    RichText::new("预设名称（如 晨间公园）")
-                                                        .color(TX_3)
-                                                        .size(FS_S),
-                                                )
-                                                .desired_width(if avail_w < 540.0 {
-                                                    130.0
-                                                } else {
-                                                    170.0
-                                                }),
-                                        )
-                                    })
-                                    .inner;
-                                let submit_enter = te_resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                                if save_clicked || submit_enter {
-                                    match self.config.save_custom_preset(&self.new_preset_name) {
-                                        Ok(cp) => {
-                                            self.new_preset_name.clear();
-                                            self.save_config_quietly();
-                                            self.toast = Some(ToastMessage::success(format!(
-                                                "已保存为「{}」",
-                                                cp.name
-                                            )));
-                                        }
-                                        Err(e) => {
-                                            self.toast = Some(ToastMessage::warn(e.to_string()));
-                                        }
-                                    }
+                        if save_preset_req {
+                            match self.config.save_custom_preset(&self.new_preset_name) {
+                                Ok(cp) => {
+                                    self.new_preset_name.clear();
+                                    self.save_config_quietly();
+                                    self.toast = Some(ToastMessage::success(format!(
+                                        "已保存为「{}」",
+                                        cp.name
+                                    )));
                                 }
-                            });
-                        });
+                                Err(e) => {
+                                    self.toast = Some(ToastMessage::warn(e.to_string()));
+                                }
+                            }
+                        }
                     });
             });
     }
@@ -822,15 +838,34 @@ impl FpvAudioMuxApp {
                             {
                                 out_reset = true;
                             }
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut self.custom_output_dir)
-                                    .desired_width(130.0)
-                                    .font(mono_font(FS_S))
-                                    .hint_text(RichText::new("默认输出").color(TX_3).size(FS_S)),
-                            );
-                            if te.changed() {
-                                out_dir_changed = true;
-                            }
+                            let te_id = ui.make_persistent_id("adv_custom_output_dir");
+                            let has_focus = ui.memory(|m| m.has_focus(te_id));
+                            let is_empty = self.custom_output_dir.trim().is_empty();
+                            Frame::new()
+                                .fill(BG_1)
+                                .stroke(if has_focus {
+                                    Stroke::new(1.0, ACCENT)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(R_2))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut self.custom_output_dir)
+                                            .id(te_id)
+                                            .frame(Frame::NONE)
+                                            .desired_width(130.0)
+                                            .font(mono_font(FS_S))
+                                            .text_color(if is_empty { TX_3 } else { TX_1 })
+                                            .hint_text(
+                                                RichText::new("默认输出").color(TX_3).size(FS_S),
+                                            ),
+                                    );
+                                    if te.changed() {
+                                        out_dir_changed = true;
+                                    }
+                                });
                         });
                         if out_dir_changed {
                             let tr = self.custom_output_dir.trim();
@@ -933,11 +968,59 @@ fn preview_mode_button(
 }
 
 fn metric_item(ui: &mut egui::Ui, key: &str, val: &str, val_col: Color32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(mono_text(key, FS_S, TX_3));
-        ui.label(mono_text(val, FS_S, val_col));
-    });
+    let mut job = egui::text::LayoutJob::default();
+    let font = mono_font(FS_S);
+    job.append(
+        key,
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: TX_3,
+            ..Default::default()
+        },
+    );
+    job.append(
+        val,
+        5.0,
+        egui::TextFormat {
+            font_id: font,
+            color: val_col,
+            ..Default::default()
+        },
+    );
+    ui.label(job);
+}
+
+fn preset_name_input(ui: &mut egui::Ui, buf: &mut String, desired_w: f32) -> bool {
+    let te_id = ui.make_persistent_id("new_preset_name_input");
+    let has_focus = ui.memory(|m| m.has_focus(te_id));
+    let stroke = if has_focus {
+        Stroke::new(1.0, ACCENT)
+    } else {
+        Stroke::NONE
+    };
+    let te_resp = Frame::new()
+        .fill(BG_1)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(R_2))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(buf)
+                    .id(te_id)
+                    .frame(Frame::NONE)
+                    .font(egui::FontId::proportional(FS_S))
+                    .text_color(TX_1)
+                    .hint_text(
+                        RichText::new("预设名称（如 晨间公园）")
+                            .color(TX_3)
+                            .size(FS_S),
+                    )
+                    .desired_width(desired_w),
+            )
+        })
+        .inner;
+    te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
 }
 
 fn adv_row(
@@ -952,23 +1035,40 @@ fn adv_row(
         let (sep, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
         ui.painter().rect_filled(sep, CornerRadius::ZERO, BG_3);
     }
+    let stack = ui.available_width() < 430.0;
     Frame::new()
         .inner_margin(Margin::symmetric(0, 9))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    right_controls(ui);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
-                            ui.label(RichText::new(title).color(TX_1).size(FS_M));
-                            ui.add(
-                                egui::Label::new(RichText::new(sub).color(TX_3).size(FS_S)).wrap(),
-                            );
+            if stack {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                    ui.label(RichText::new(title).color(TX_1).size(FS_M));
+                    ui.add(egui::Label::new(RichText::new(sub).color(TX_3).size(FS_S)).wrap());
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        right_controls(ui);
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        right_controls(ui);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
+                                ui.label(RichText::new(title).color(TX_1).size(FS_M));
+                                ui.add(
+                                    egui::Label::new(RichText::new(sub).color(TX_3).size(FS_S))
+                                        .wrap(),
+                                );
+                            });
                         });
                     });
                 });
-            });
+            }
         });
 }

@@ -7,10 +7,9 @@ use eframe::egui::{
 
 use crate::app::{AppMode, FpvAudioMuxApp};
 use crate::theme::{
-    BG_0, BG_1, BG_3, BG_4, FS_L, FS_S, FS_XS, R_1, R_2, TOP_BAR_H, TX_1, TX_3, body_font,
-    bold_text, mono_text,
+    BG_0, BG_1, BG_3, BG_4, FS_L, FS_S, R_2, TOP_BAR_H, TX_1, body_font, bold_text,
 };
-use crate::widgets::{brand_logo_icon, segmented_control};
+use crate::widgets::{brand_logo_icon, mono_tag, segmented_control, segmented_control_width};
 
 impl FpvAudioMuxApp {
     pub(crate) fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -43,13 +42,7 @@ impl FpvAudioMuxApp {
                             ".",
                             env!("CARGO_PKG_VERSION_MINOR"),
                         );
-                        Frame::new()
-                            .fill(BG_3)
-                            .corner_radius(CornerRadius::same(R_1))
-                            .inner_margin(Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(mono_text(ver_txt, FS_XS, TX_3));
-                            });
+                        mono_tag(ui, ver_txt, false);
                     },
                 );
 
@@ -80,20 +73,18 @@ impl FpvAudioMuxApp {
                     },
                 );
 
-                // Center: Strictly centered Single / Batch segmented switcher
-                let seg_rect = Rect::from_center_size(bar_rect.center(), Vec2::new(204.0, 34.0));
+                // Center: Strictly pixel-centered Single / Batch segmented switcher
+                let mode_opts = [(AppMode::Single, "单条配音"), (AppMode::Batch, "批量目录")];
+                let seg_w = segmented_control_width(ui, &mode_opts, true);
+                let seg_rect = Rect::from_center_size(bar_rect.center(), Vec2::new(seg_w, 34.0));
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(seg_rect)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        if let Some(next_mode) = segmented_control(
-                            ui,
-                            BG_0,
-                            &[(AppMode::Single, "单条配音"), (AppMode::Batch, "批量目录")],
-                            self.mode,
-                            true,
-                        ) {
+                        if let Some(next_mode) =
+                            segmented_control(ui, BG_0, &mode_opts, self.mode, true)
+                        {
                             self.mode = next_mode;
                             if self.preview_output.is_some() {
                                 self.preview_stale = true;

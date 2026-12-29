@@ -1582,10 +1582,8 @@ impl FpvAudioMuxApp {
             TX_1,
         );
     }
-}
 
-impl eframe::App for FpvAudioMuxApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub(crate) fn render_app_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_background_workers();
 
@@ -1736,6 +1734,12 @@ impl eframe::App for FpvAudioMuxApp {
         // 7. Floating toast & drag-and-drop overlay
         toast_overlay(&ctx, &mut self.toast);
         self.render_drag_overlay(&ctx);
+    }
+}
+
+impl eframe::App for FpvAudioMuxApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_app_ui(ui);
     }
 }
 
@@ -2135,7 +2139,9 @@ mod tests {
     fn collect_shape_text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
             egui::epaint::Shape::Text(t) => {
-                out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                if !t.galley.text().is_empty() {
+                    out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                }
             }
             egui::epaint::Shape::Vec(v) => {
                 for s in v {
@@ -2677,5 +2683,482 @@ mod tests {
         assert_eq!(app.batch_scan.as_ref().unwrap().folder, r"H:\cur");
         assert!(app.batch_scan.as_ref().unwrap().pairs[0].bbl.is_none());
         assert!(app.single_log.is_none());
+    }
+
+    #[test]
+    fn toast_lifecycle_auto_dismiss_only_for_info_and_success() {
+        use std::time::Instant;
+
+        let mut info = ToastMessage::info("信息提示");
+        assert_eq!(info.kind, ToastKind::Info);
+        assert!(!info.is_expired());
+        info.created_at = Instant::now() - Duration::from_secs(4);
+        assert!(
+            info.is_expired(),
+            "info toast should auto-dismiss after 3.5s"
+        );
+        info.hovered = true;
+        assert!(!info.is_expired(), "hovering pauses auto-dismiss");
+
+        let mut ok = ToastMessage::success("成功提示");
+        ok.created_at = Instant::now() - Duration::from_secs(4);
+        assert!(ok.is_expired());
+
+        let mut warn = ToastMessage::warn("警告常驻");
+        warn.created_at = Instant::now() - Duration::from_secs(60);
+        assert!(!warn.is_expired());
+
+        let mut err = ToastMessage::error("错误常驻");
+        err.created_at = Instant::now() - Duration::from_secs(60);
+        assert!(!err.is_expired());
+    }
+
+    fn make_mock_preview_output(is_partial: bool) -> PreviewOutput {
+        use fpv_core::audio_synth::SynthMetrics;
+        use fpv_core::pipeline::FusionStatus;
+
+        PreviewOutput {
+            token: "test_token".into(),
+            source_kind: PreviewSource::Bbl,
+            pcm16: Arc::new(vec![[0, 0]; 48_000]),
+            waveform_peaks: (0..240)
+                .map(|i| ((i as f32 * 0.13).sin().abs() * 0.8 + 0.1).min(1.0))
+                .collect(),
+            sample_rate: 48_000,
+            start_s: if is_partial { 64.0 } else { 0.0 },
+            end_s: if is_partial { 84.0 } else { 402.0 },
+            auto_start: is_partial,
+            start_clamped: false,
+            duration_s: if is_partial { 20.0 } else { 402.0 },
+            full_duration_s: 402.0,
+            is_partial,
+            render_ms: 420,
+            total_ms: 420,
+            cache_hit: false,
+            o4_fused: true,
+            fusion_status: FusionStatus::Active,
+            fusion_message: String::new(),
+            metrics: SynthMetrics {
+                rms_dbfs: -16.1,
+                peak_dbfs: -1.1,
+                crest_db: 15.0,
+                stereo_corr: 0.85,
+                limiter_gr_max_db: -0.5,
+                limiter_active_pct: 1.2,
+                pulse_rel_db: -7.4,
+            },
+        }
+    }
+
+    #[test]
+    fn headless_egui_840px_full_workbench_all_modes_fit() {
+        use fpv_core::gyro_match::GyroMatchScore;
+        use fpv_core::mp4_mux::MuxResult;
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(840.0, 620.0));
+        let run_workbench = |ctx: &egui::Context,
+                             app: &mut FpvAudioMuxApp|
+         -> Vec<(String, Rect)> {
+            let mut texts = Vec::new();
+            for frame in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(viewport),
+                    time: Some(frame as f64 * 0.016),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let ui_ctx = ui.ctx().clone();
+                    let screen_w = ui_ctx.content_rect().width().max(640.0);
+                    let is_narrow = screen_w < 940.0;
+                    let left_w = match app.mode {
+                        AppMode::Single => {
+                            if is_narrow {
+                                320.0
+                            } else {
+                                380.0
+                            }
+                        }
+                        AppMode::Batch => {
+                            let ratio = if is_narrow { 0.524 } else { 0.535 };
+                            (screen_w * ratio).clamp(360.0, 640.0)
+                        }
+                    };
+                    egui::Panel::top("top_header")
+                        .exact_size(crate::theme::TOP_BAR_H)
+                        .show_separator_line(false)
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            app.render_top_bar(ui, &ui_ctx);
+                        });
+                    egui::Panel::bottom("bottom_bar")
+                        .exact_size(crate::theme::BOTTOM_BAR_H)
+                        .show_separator_line(false)
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            app.render_bottom_bar(ui, &ui_ctx);
+                        });
+                    if app.job_logs_open {
+                        egui::Panel::bottom("job_log_panel")
+                            .exact_size(crate::theme::LOG_PANEL_H)
+                            .show_separator_line(false)
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| {
+                                app.render_log_drawer(ui);
+                            });
+                    }
+                    egui::Panel::left("left_pane")
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .exact_size(left_w)
+                        .frame(
+                            Frame::new()
+                                .fill(crate::theme::BG_1)
+                                .inner_margin(Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("left_pane_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    match app.mode {
+                                        AppMode::Single => app.render_left_single(ui, &ui_ctx),
+                                        AppMode::Batch => app.render_left_batch(ui, &ui_ctx),
+                                    }
+                                    app.render_results_panel(ui);
+                                });
+                        });
+                    egui::CentralPanel::default()
+                        .frame(
+                            Frame::new()
+                                .fill(crate::theme::BG_0)
+                                .inner_margin(Margin::same(14)),
+                        )
+                        .show(ui, |ui| {
+                            let single_empty = app.mode == AppMode::Single && app.is_single_empty();
+                            egui::ScrollArea::vertical()
+                                .id_salt("right_pane_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_enabled_ui(!single_empty, |ui| {
+                                        app.render_right_acoustic(ui, &ui_ctx);
+                                    });
+                                });
+                        });
+                    toast_overlay(&ui_ctx, &mut app.toast);
+                });
+                if frame == 1 {
+                    for c in &out.shapes {
+                        collect_shape_text_rects(&c.shape, &mut texts);
+                    }
+                }
+                out.textures_delta.clear();
+            }
+            texts
+        };
+
+        // Case 1: Single empty state at 840x620 + centered header check
+        let ctx1 = egui::Context::default();
+        configure_fonts_and_style(&ctx1);
+        let mut app = make_test_app();
+        app.mode = AppMode::Single;
+        app.pro_drawer_open = false;
+        let t1 = run_workbench(&ctx1, &mut app);
+        let single_seg_r = t1.iter().find(|(s, _)| s == "单条配音").unwrap().1;
+        let batch_seg_r = t1.iter().find(|(s, _)| s == "批量目录").unwrap().1;
+        let seg_mid = (single_seg_r.left() + batch_seg_r.right()) * 0.5;
+        assert!(
+            (seg_mid - 420.0).abs() < 6.0,
+            "top bar switcher should be centered near 420px, got {seg_mid}"
+        );
+        for (s, r) in &t1 {
+            assert!(
+                r.left() >= -1.0 && r.right() <= 841.0,
+                "single-empty text '{s}' overflowed 840px: {r:?}"
+            );
+        }
+
+        // Verify clicking disabled export button in single-empty does NOT trigger job_running
+        let exp_r = t1.iter().find(|(s, _)| s == "导出带声成片").unwrap().1;
+        let click_exp = |t: f64, pressed: bool| egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(t),
+            events: vec![
+                egui::Event::PointerMoved(exp_r.center()),
+                egui::Event::PointerButton {
+                    pos: exp_r.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx1.run_ui(click_exp(0.1, true), |ui| {
+            egui::Panel::bottom("b").exact_size(64.0).show(ui, |ui| {
+                app.render_bottom_bar(ui, &ui.ctx().clone());
+            });
+            egui::CentralPanel::default().show(ui, |_| {});
+        });
+        assert!(!app.job_running);
+        let _ = std::any::type_name::<fn(&mut FpvAudioMuxApp, &mut egui::Ui, &mut eframe::Frame)>();
+
+        // Case 2: Single ready + 20s waveform + result + toast
+        let ctx2 = egui::Context::default();
+        configure_fonts_and_style(&ctx2);
+        let mut app2 = make_test_app();
+        app2.mode = AppMode::Single;
+        app2.config.route_mode = RouteMode::Both;
+        app2.single_videos = vec![
+            make_dummy_video_info("DJI_20261228162237_0019_D.MP4", 210.0),
+            make_dummy_video_info("DJI_20261228162620_0020_D.MP4", 192.0),
+        ];
+        app2.single_bbl = Some(make_dummy_bbl_meta("btfl_004.bbl", 405.0));
+        app2.single_log = Some(make_dummy_log_meta("flylog.log", 408.0));
+        app2.single_bbl_match_badge = Some("r=0.986".into());
+        app2.single_bbl_candidates_open = true;
+        app2.single_bbl_candidates = vec![SingleGyroCandidate {
+            meta: make_dummy_bbl_meta("btfl_004.bbl", 405.0),
+            score: GyroMatchScore {
+                correlation: 0.986,
+                offset_s: 0.312,
+                valid_coverage: 0.984,
+                passed_gate: true,
+                reject_reason: None,
+            },
+        }];
+        app2.preview_output = Some(Arc::new(make_mock_preview_output(true)));
+        app2.job_results = vec![PipelineItemResult {
+            source_videos: vec![PathBuf::from(r"H:\近期耍起\pavo20\DJI_0019.MP4")],
+            mode_tag: "bbl".into(),
+            mux: MuxResult {
+                output_path: r"H:\近期耍起\pavo20\output_video\DJI_0019_merged_bbl_audio.mp4"
+                    .into(),
+                overwrote_existing: false,
+                output_size: 5_540_000_000,
+                orig_size: 5_500_000_000,
+                segment_count: 2,
+                audio_track_id: Some(4),
+                video_duration_s: 402.0,
+            },
+            align: None,
+            o4_fused: true,
+            render_ms: Some(420),
+            metrics: None,
+        }];
+        app2.toast = Some(ToastMessage::success("导出完成 · 原片未改动"));
+        let t2 = run_workbench(&ctx2, &mut app2);
+        assert!(t2.iter().any(|(s, _)| s.contains("01:04.0")));
+        assert!(t2.iter().any(|(s, _)| s.contains("导出完成")));
+        for (s, r) in &t2 {
+            assert!(
+                r.left() >= -1.0 && r.right() <= 841.0,
+                "single-ready text '{s}' overflowed 840px: {r:?}"
+            );
+        }
+
+        // Case 3a: Batch + Both + Pro drawer open + Log drawer open at 840x620
+        let ctx3 = egui::Context::default();
+        configure_fonts_and_style(&ctx3);
+        let mut app3 = make_test_app();
+        app3.mode = AppMode::Batch;
+        app3.config.route_mode = RouteMode::Both;
+        app3.pro_drawer_open = true;
+        app3.adv_drawer_open = false;
+        app3.job_logs_open = true;
+        app3.job_logs = vec![
+            "16:24:10  载入 2 段 DJI 原片 · co64 合并预检通过".into(),
+            "16:24:12  3D 陀螺仪对齐 · 偏移 +312 ms · r 0.986".into(),
+        ];
+        app3.batch_folder = r"H:\近期耍起\pavo20".into();
+        app3.batch_bbl_folder = r"H:\近期耍起\bbl".into();
+        app3.batch_log_folder = r"H:\logs".into();
+        app3.batch_scan = Some(FolderScanResult {
+            folder: app3.batch_folder.clone(),
+            bbl_folder: Some(app3.batch_bbl_folder.clone()),
+            log_folder: Some(app3.batch_log_folder.clone()),
+            pairs: vec![BatchPair {
+                video: build_video_group(vec![
+                    make_dummy_video_info("DJI_20261228162237_0019_D.MP4", 210.0),
+                    make_dummy_video_info("DJI_20261228162620_0020_D.MP4", 192.0),
+                ]),
+                bbl: Some(make_dummy_bbl_meta("btfl_004.bbl", 405.0)),
+                log: None,
+                bbl_confident: true,
+                log_confident: false,
+                bbl_gyro_corr: Some(0.986),
+                log_gyro_corr: None,
+                checked: true,
+                note: "陀螺仪锁定".into(),
+            }],
+            all_videos: vec![],
+            all_bbls: vec![make_dummy_bbl_meta("btfl_004.bbl", 405.0)],
+            all_logs: vec![],
+            skipped: SkippedSummary {
+                videos: vec![],
+                bbls: vec![],
+                logs: vec![],
+            },
+        });
+        let t3a = run_workbench(&ctx3, &mut app3);
+        assert!(t3a.iter().any(|(s, _)| s.contains("co64 合并预检通过")));
+        for (s, r) in &t3a {
+            assert!(
+                r.left() >= -1.0 && r.right() <= 841.0,
+                "batch-840px-log text '{s}' overflowed 840px: {r:?}"
+            );
+        }
+
+        // Case 3b: Verify right pane at exact 840px batch width (400px right column) with both
+        // Pro Tuning (single-column fallback) and Advanced Options (12.0 ms & _v02 / _v03) fully rendered.
+        let right_only_viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 2000.0));
+        let ctx3b = egui::Context::default();
+        configure_fonts_and_style(&ctx3b);
+        app3.pro_drawer_open = true;
+        app3.adv_drawer_open = true;
+        let mut t3b = Vec::new();
+        let mut out3b = ctx3b.run_ui(
+            egui::RawInput {
+                screen_rect: Some(right_only_viewport),
+                ..Default::default()
+            },
+            |ui| {
+                let ui_ctx = ui.ctx().clone();
+                egui::CentralPanel::default()
+                    .frame(
+                        Frame::new()
+                            .fill(crate::theme::BG_0)
+                            .inner_margin(Margin::same(14)),
+                    )
+                    .show(ui, |ui| {
+                        app3.render_right_acoustic(ui, &ui_ctx);
+                    });
+            },
+        );
+        for c in &out3b.shapes {
+            collect_shape_text_rects(&c.shape, &mut t3b);
+        }
+        out3b.textures_delta.clear();
+        assert!(t3b.iter().any(|(s, _)| s.contains("音高 / 转速倍率")));
+        assert!(t3b.iter().any(|(s, _)| s.contains("12.0 ms")));
+        assert!(t3b.iter().any(|(s, _)| s.contains("_v02 / _v03")));
+        for (s, r) in &t3b {
+            assert!(
+                r.left() >= -1.0 && r.right() <= 401.0,
+                "right-pane-840px text '{s}' overflowed 400px right pane: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn real_sample_readonly_h_drive_smoke() {
+        let vid_dir = Path::new(r"H:\近期耍起\pavo20");
+        let bbl_dir = Path::new(r"H:\近期耍起\bbl");
+        assert!(vid_dir.is_dir(), "H:\\近期耍起\\pavo20 不存在");
+        assert!(bbl_dir.is_dir(), "H:\\近期耍起\\bbl 不存在");
+
+        let scan =
+            fpv_core::pairing::scan_dirs_and_pair(vid_dir, Some(bbl_dir), None).expect("扫描失败");
+        assert!(!scan.pairs.is_empty(), "应扫描出 pavo20 视频组");
+
+        let pair = scan
+            .pairs
+            .iter()
+            .find(|p| p.bbl.is_some())
+            .expect("应存在已匹配 BBL 的视频组");
+        let preview = PipelineEngine::new()
+            .generate_preview(&PreviewRequest {
+                mode: RouteMode::Bbl,
+                preview_source: None,
+                bbl_path: pair.bbl.as_ref().map(|b| PathBuf::from(&b.path)),
+                log_path: None,
+                mp4_paths: pair.video.paths.iter().map(PathBuf::from).collect(),
+                preset: fpv_core::audio_synth::DronePresetId::Cinewhoop,
+                style: fpv_core::audio_synth::SoundStyleId::Cinematic,
+                tuning: fpv_core::audio_synth::TuningParams::default(),
+                start_s: None,
+                clip_duration_s: 20.0,
+                full_render: false,
+                response_comp_ms: 12.0,
+            })
+            .expect("20s 内存试听失败");
+        assert_eq!(preview.waveform_peaks.len(), 240);
+
+        let ctx = egui::Context::default();
+        configure_fonts_and_style(&ctx);
+        let mut app = make_test_app();
+        app.mode = AppMode::Batch;
+        app.batch_folder = vid_dir.to_string_lossy().to_string();
+        app.batch_bbl_folder = bbl_dir.to_string_lossy().to_string();
+        app.batch_scan = Some(scan);
+        app.preview_output = Some(preview);
+
+        for (w, h) in [(1060.0f32, 820.0f32), (840.0f32, 620.0f32)] {
+            let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            for frame in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        time: Some(frame as f64 * 0.016),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let ui_ctx = ui.ctx().clone();
+                        let left_w =
+                            (w * if w < 940.0 { 0.524 } else { 0.535 }).clamp(360.0, 640.0);
+                        egui::Panel::top("t")
+                            .exact_size(crate::theme::TOP_BAR_H)
+                            .show_separator_line(false)
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| app.render_top_bar(ui, &ui_ctx));
+                        egui::Panel::bottom("b")
+                            .exact_size(crate::theme::BOTTOM_BAR_H)
+                            .show_separator_line(false)
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| app.render_bottom_bar(ui, &ui_ctx));
+                        egui::Panel::left("l")
+                            .resizable(false)
+                            .exact_size(left_w)
+                            .show_separator_line(false)
+                            .frame(
+                                Frame::new()
+                                    .fill(crate::theme::BG_1)
+                                    .inner_margin(Margin::same(14)),
+                            )
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("real_l", w as i32))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| app.render_left_batch(ui, &ui_ctx));
+                            });
+                        egui::CentralPanel::default()
+                            .frame(
+                                Frame::new()
+                                    .fill(crate::theme::BG_0)
+                                    .inner_margin(Margin::same(14)),
+                            )
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("real_r", w as i32))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| app.render_right_acoustic(ui, &ui_ctx));
+                            });
+                    },
+                );
+                if frame == 1 {
+                    let mut texts = Vec::new();
+                    for c in &out.shapes {
+                        collect_shape_text_rects(&c.shape, &mut texts);
+                    }
+                    for (s, r) in &texts {
+                        assert!(
+                            r.left() >= -1.0 && r.right() <= w + 1.0,
+                            "real sample text '{s}' overflowed {w}px: {r:?}"
+                        );
+                    }
+                }
+                out.textures_delta.clear();
+            }
+        }
     }
 }

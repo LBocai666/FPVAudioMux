@@ -76,6 +76,23 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     });
 }
 
+/// Exact pixel width of `segmented_control` so headers can center it with zero offset drift.
+pub fn segmented_control_width<T>(ui: &egui::Ui, options: &[(T, &str)], is_top_bar: bool) -> f32 {
+    let pad_x = if is_top_bar { 14.0 } else { 11.0 };
+    let font_size = if is_top_bar { FS_M } else { FS_S };
+    let mut sum = 4.0; // inner_margin(2) * 2
+    for (idx, (_, label)) in options.iter().enumerate() {
+        let galley = ui
+            .painter()
+            .layout_no_wrap((*label).to_string(), bold_font(font_size), TX_1);
+        sum += galley.size().x + pad_x * 2.0;
+        if idx + 1 < options.len() {
+            sum += 2.0; // item_spacing.x
+        }
+    }
+    sum
+}
+
 /// Segmented control (`bg` outer well; top-bar variant uses ACCENT_DIM + ACCENT text).
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
@@ -88,62 +105,69 @@ pub fn segmented_control<T: Copy + PartialEq>(
     let item_h = if is_top_bar { 30.0 } else { 26.0 };
     let pad_x = if is_top_bar { 14.0 } else { 11.0 };
     let font_size = if is_top_bar { FS_M } else { FS_S };
+    let total_w = segmented_control_width(ui, options, is_top_bar);
 
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for &(val, label) in options {
-                    let active = val == current;
-                    let text_col = if active {
-                        if is_top_bar { ACCENT } else { TX_1 }
-                    } else {
-                        TX_2
-                    };
-                    let fill = if active {
-                        if is_top_bar { ACCENT_DIM } else { BG_3 }
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let font = if active {
-                        bold_font(font_size)
-                    } else {
-                        body_font(font_size)
-                    };
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap(label.to_string(), font, text_col);
-                    let size = Vec2::new(galley.size().x + pad_x * 2.0, item_h);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    if ui.is_rect_visible(rect) {
-                        let bg_col = if active {
-                            fill
-                        } else if resp.hovered() {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        if bg_col != Color32::TRANSPARENT {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(5), bg_col);
+    ui.allocate_ui_with_layout(
+        Vec2::new(total_w, item_h + 4.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            Frame::new()
+                .fill(bg)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::same(2))
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for &(val, label) in options {
+                            let active = val == current;
+                            let text_col = if active {
+                                if is_top_bar { ACCENT } else { TX_1 }
+                            } else {
+                                TX_2
+                            };
+                            let fill = if active {
+                                if is_top_bar { ACCENT_DIM } else { BG_3 }
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let font = if active {
+                                bold_font(font_size)
+                            } else {
+                                body_font(font_size)
+                            };
+                            let galley =
+                                ui.painter()
+                                    .layout_no_wrap(label.to_string(), font, text_col);
+                            let size = Vec2::new(galley.size().x + pad_x * 2.0, item_h);
+                            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                            if ui.is_rect_visible(rect) {
+                                let bg_col = if active {
+                                    fill
+                                } else if resp.hovered() {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if bg_col != Color32::TRANSPARENT {
+                                    ui.painter()
+                                        .rect_filled(rect, CornerRadius::same(5), bg_col);
+                                }
+                                let text_pos = rect.center() - galley.size() * 0.5;
+                                ui.painter().galley(text_pos, galley, text_col);
+                            }
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                                && !active
+                            {
+                                picked = Some(val);
+                            }
                         }
-                        let text_pos = rect.center() - galley.size() * 0.5;
-                        ui.painter().galley(text_pos, galley, text_col);
-                    }
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                        && !active
-                    {
-                        picked = Some(val);
-                    }
-                }
-            });
-        });
+                    });
+                });
+        },
+    );
     picked
 }
 
@@ -200,8 +224,18 @@ struct BtnSpec {
     fg_hover: Color32,
 }
 
-fn custom_text_button(ui: &mut egui::Ui, text: &str, spec: BtnSpec) -> Response {
-    let enabled = ui.is_enabled();
+fn custom_text_button_state(
+    ui: &mut egui::Ui,
+    text: &str,
+    spec: BtnSpec,
+    force_enabled: bool,
+) -> Response {
+    let enabled = ui.is_enabled() && force_enabled;
+    let alpha = if force_enabled {
+        1.0
+    } else {
+        ui.visuals().disabled_alpha
+    };
     let font = if spec.bold {
         bold_font(spec.font_size)
     } else {
@@ -211,11 +245,16 @@ fn custom_text_button(ui: &mut egui::Ui, text: &str, spec: BtnSpec) -> Response 
         .painter()
         .layout_no_wrap(text.to_string(), font, spec.fg_idle);
     let w = (galley.size().x + spec.pad_x * 2.0).max(spec.min_w);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, spec.height), Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, spec.height), sense);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && resp.hovered();
-        let bg = if hovered { spec.bg_hover } else { spec.bg_idle };
-        let fg = if hovered { spec.fg_hover } else { spec.fg_idle };
+        let bg = (if hovered { spec.bg_hover } else { spec.bg_idle }).linear_multiply(alpha);
+        let fg = (if hovered { spec.fg_hover } else { spec.fg_idle }).linear_multiply(alpha);
         if bg != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, CornerRadius::same(R_2), bg);
         }
@@ -227,6 +266,151 @@ fn custom_text_button(ui: &mut egui::Ui, text: &str, spec: BtnSpec) -> Response 
     } else {
         resp
     }
+}
+
+fn custom_text_button(ui: &mut egui::Ui, text: &str, spec: BtnSpec) -> Response {
+    custom_text_button_state(ui, text, spec, true)
+}
+
+#[derive(Clone, Copy)]
+enum TriangleDir {
+    Up,
+    Down,
+    Right,
+}
+
+fn paint_small_triangle(painter: &egui::Painter, center: Pos2, dir: TriangleDir, color: Color32) {
+    let pts = match dir {
+        TriangleDir::Up => vec![
+            Pos2::new(center.x, center.y - 2.2),
+            Pos2::new(center.x + 3.5, center.y + 2.2),
+            Pos2::new(center.x - 3.5, center.y + 2.2),
+        ],
+        TriangleDir::Down => vec![
+            Pos2::new(center.x - 3.5, center.y - 2.2),
+            Pos2::new(center.x + 3.5, center.y - 2.2),
+            Pos2::new(center.x, center.y + 2.2),
+        ],
+        TriangleDir::Right => vec![
+            Pos2::new(center.x - 2.0, center.y - 3.5),
+            Pos2::new(center.x + 2.5, center.y),
+            Pos2::new(center.x - 2.0, center.y + 3.5),
+        ],
+    };
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+pub fn btn_secondary_enabled(
+    ui: &mut egui::Ui,
+    text: &str,
+    small: bool,
+    enabled: bool,
+) -> Response {
+    custom_text_button_state(
+        ui,
+        text,
+        BtnSpec {
+            height: if small { 26.0 } else { 28.0 },
+            pad_x: if small { 10.0 } else { 12.0 },
+            font_size: FS_S,
+            bold: false,
+            min_w: 0.0,
+            bg_idle: BG_3,
+            bg_hover: BG_4,
+            fg_idle: TX_1,
+            fg_hover: TX_1,
+        },
+        enabled,
+    )
+}
+
+/// Ghost button with a crisp vector disclosure triangle on the right (avoids missing glyph boxes).
+pub fn btn_ghost_chevron(
+    ui: &mut egui::Ui,
+    text: &str,
+    open: bool,
+    up_when_closed: bool,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let pad_x = 10.0;
+    let gap = 6.0;
+    let tri_w = 7.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), body_font(FS_S), TX_2);
+    let w = galley.size().x + gap + tri_w + pad_x * 2.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && resp.hovered();
+        let bg = if hovered { BG_3 } else { Color32::TRANSPARENT };
+        let fg = if hovered { TX_1 } else { TX_2 };
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(R_2), bg);
+        }
+        let text_pos = Pos2::new(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, fg);
+        let dir = if up_when_closed {
+            if open {
+                TriangleDir::Down
+            } else {
+                TriangleDir::Up
+            }
+        } else if open {
+            TriangleDir::Up
+        } else {
+            TriangleDir::Down
+        };
+        paint_small_triangle(
+            ui.painter(),
+            Pos2::new(rect.right() - pad_x - tri_w * 0.5, rect.center().y),
+            dir,
+            fg,
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Compact borderless disclosure row with left vector triangle (`>` closed, `v` open).
+pub fn disclosure_link(ui: &mut egui::Ui, text: &str, open: bool, color: Color32) -> Response {
+    let tri_w = 10.0;
+    let gap = 4.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), body_font(FS_S), color);
+    let w = tri_w + gap + galley.size().x + 4.0;
+    let h = galley.size().y.max(20.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fg = if resp.hovered() && color == TX_3 {
+            TX_1
+        } else {
+            color
+        };
+        let dir = if open {
+            TriangleDir::Down
+        } else {
+            TriangleDir::Right
+        };
+        paint_small_triangle(
+            ui.painter(),
+            Pos2::new(rect.left() + 5.0, rect.center().y),
+            dir,
+            fg,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                rect.left() + tri_w + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn btn_primary(ui: &mut egui::Ui, text: &str, small: bool) -> Response {
@@ -614,7 +798,7 @@ pub fn prop_drone_tile(
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(70.0), height), Sense::click());
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
+        let p = ui.painter_at(rect);
         let bg = if resp.hovered() && !selected {
             BG_3
         } else {
@@ -641,12 +825,23 @@ pub fn prop_drone_tile(
         let prop_col = if selected { ACCENT } else { TX_3 };
         p.circle_stroke(circle_center, circle_r, Stroke::new(stroke_w, prop_col));
 
+        let inner_w = (rect.width() - pad * 2.0).max(40.0);
         let title_pos = Pos2::new(rect.left() + pad, rect.top() + pad + 36.0);
-        let title_galley = p.layout_no_wrap(cfg.short.to_string(), bold_font(FS_S), TX_1);
+        let title_font = if width < 118.0 {
+            bold_font(FS_XS)
+        } else {
+            bold_font(FS_S)
+        };
+        let title_galley = p.layout_no_wrap(cfg.short.to_string(), title_font, TX_1);
         p.galley(title_pos, title_galley, TX_1);
 
         let sub_pos = Pos2::new(rect.left() + pad, title_pos.y + 18.0);
-        let sub_galley = p.layout_no_wrap(subtitle.to_string(), body_font(FS_XS), TX_3);
+        let sub_font = if width < 118.0 {
+            body_font(10.0)
+        } else {
+            body_font(FS_XS)
+        };
+        let sub_galley = p.layout(subtitle.to_string(), sub_font, TX_3, inner_w);
         p.galley(sub_pos, sub_galley, TX_3);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -840,16 +1035,17 @@ pub fn waveform_view(ui: &mut egui::Ui, player: &mut PreviewAudioPlayer, out: &P
     let desired_h = 80.0;
     let width = ui.available_width().max(180.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, desired_h), Sense::click_and_drag());
+    let wave_inner = rect.shrink2(Vec2::new(6.0, 5.0));
 
     if (resp.clicked() || resp.dragged())
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let frac = ((pos.x - wave_inner.left()) / wave_inner.width().max(1.0)).clamp(0.0, 1.0);
         player.seek_fraction(frac);
     }
 
     let progress = player.progress_01();
-    let playhead_x = rect.left() + rect.width() * progress;
+    let playhead_x = wave_inner.left() + wave_inner.width() * progress;
     let painter = ui.painter_at(rect);
 
     if out.is_partial {
@@ -858,11 +1054,11 @@ pub fn waveform_view(ui: &mut egui::Ui, player: &mut PreviewAudioPlayer, out: &P
 
     let bars = &out.waveform_peaks;
     if !bars.is_empty() {
-        let step = 3.0f32;
-        let bar_w = 2.0f32;
-        let n_cols = ((rect.width() / step).floor() as usize).max(1);
-        let max_h = (rect.height() - 10.0).max(8.0);
-        let cy = rect.center().y;
+        let step = 3.5f32;
+        let bar_w = 2.2f32;
+        let n_cols = ((wave_inner.width() / step).floor() as usize).max(1);
+        let max_h = wave_inner.height().max(8.0);
+        let cy = wave_inner.center().y;
         let unplayed_col = if out.is_partial {
             WAVE_REGION
         } else {
@@ -870,20 +1066,20 @@ pub fn waveform_view(ui: &mut egui::Ui, player: &mut PreviewAudioPlayer, out: &P
         };
 
         for j in 0..n_cols {
-            let x = rect.left() + j as f32 * step;
+            let x = wave_inner.left() + j as f32 * step;
             let src_idx = (j * bars.len()) / n_cols;
             let amp = bars.get(src_idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
             let bh = (amp * max_h).max(2.0);
             let col = if x < playhead_x { ACCENT } else { unplayed_col };
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(x, cy - bh * 0.5), Vec2::new(bar_w, bh)),
-                CornerRadius::ZERO,
+                CornerRadius::same(1),
                 col,
             );
         }
     }
 
-    // Playhead line + top triangle
+    // Playhead line + top triangle inset cleanly inside wave bounds
     painter.rect_filled(
         Rect::from_center_size(
             Pos2::new(playhead_x, rect.center().y),
@@ -894,9 +1090,9 @@ pub fn waveform_view(ui: &mut egui::Ui, player: &mut PreviewAudioPlayer, out: &P
     );
     painter.add(Shape::convex_polygon(
         vec![
-            Pos2::new(playhead_x - 5.0, rect.top()),
-            Pos2::new(playhead_x + 5.0, rect.top()),
-            Pos2::new(playhead_x, rect.top() + 6.0),
+            Pos2::new(playhead_x - 4.5, rect.top()),
+            Pos2::new(playhead_x + 4.5, rect.top()),
+            Pos2::new(playhead_x, rect.top() + 5.5),
         ],
         TX_1,
         Stroke::NONE,
@@ -910,8 +1106,8 @@ pub fn waveform_view(ui: &mut egui::Ui, player: &mut PreviewAudioPlayer, out: &P
     let base_start = if out.is_partial { out.start_s } else { 0.0 };
 
     if let Some(hpos) = resp.hover_pos() {
-        let hf = ((hpos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let hx = rect.left() + rect.width() * hf;
+        let hf = ((hpos.x - wave_inner.left()) / wave_inner.width().max(1.0)).clamp(0.0, 1.0);
+        let hx = wave_inner.left() + wave_inner.width() * hf;
         let hs = base_start + hf as f64 * clip_dur;
         painter.line_segment(
             [
@@ -954,15 +1150,11 @@ pub fn waveform_view(ui: &mut egui::Ui, player: &mut PreviewAudioPlayer, out: &P
         }
     }
 
-    // Time readout line (left: current absolute position; right: remaining time)
+    // Time readout line (left: current absolute position; right: remaining clip time)
     ui.add_space(6.0);
-    let abs_pos = base_start + player.position_s().min(clip_dur);
-    let total_ref = if out.is_partial {
-        out.full_duration_s.max(abs_pos)
-    } else {
-        clip_dur.max(abs_pos)
-    };
-    let rem = (total_ref - abs_pos).max(0.0);
+    let clip_pos = player.position_s().min(clip_dur);
+    let abs_pos = base_start + clip_pos;
+    let rem = (clip_dur - clip_pos).max(0.0);
     ui.horizontal(|ui| {
         ui.label(mono_text(format_timecode_tenths(abs_pos), FS_S, TX_1));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1051,7 +1243,8 @@ pub fn toast_overlay(ctx: &egui::Context, toast_opt: &mut Option<ToastMessage>) 
     let msg_txt = t.text.clone();
 
     let area_resp = egui::Area::new(egui::Id::unique("floating_toast"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
+        .fade_in(false)
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -78.0))
         .show(ctx, |ui| {
             ui.set_max_width(max_w);
