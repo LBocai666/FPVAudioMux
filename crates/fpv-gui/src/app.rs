@@ -17,9 +17,14 @@ use fpv_core::audio_synth::{DronePresetId, SoundStyleId, TUNING_META};
 use fpv_core::bbl_parser::{BblQuickMeta, read_bbl_quick_meta};
 use fpv_core::config::AppConfig;
 use fpv_core::flylog::{FlylogQuickMeta, read_flylog_quick_meta};
+use fpv_core::gyro_match::{
+    BatchGyroRefineResult, SingleGyroCandidate, SingleGyroMatchResult, find_matching_bbl_in_dir,
+    find_matching_log_in_dir, refine_batch_pairs_with_gyro,
+};
 use fpv_core::mp4_probe::{VideoInfo, probe_video_info};
 use fpv_core::pairing::{
-    BatchPair, FolderScanResult, build_video_group, is_dji_split_continuation, scan_folder_and_pair,
+    BatchPair, DirContentKind, FolderScanResult, build_video_group, inspect_dir_content_kind,
+    is_dji_split_continuation, same_dir_ci, scan_dirs_and_pair,
 };
 use fpv_core::pipeline::{
     FusionStatus, PipelineEngine, PipelineEvent, PipelineItem, PipelineItemError,
@@ -47,6 +52,40 @@ enum ScanBgMsg {
     Done {
         req_id: u64,
         result: Result<FolderScanResult, String>,
+    },
+}
+
+enum BatchGyroBgMsg {
+    Progress {
+        req_id: u64,
+        scan_gen: u64,
+        progress: f32,
+        stage: String,
+    },
+    Done {
+        req_id: u64,
+        scan_gen: u64,
+        full_verify: bool,
+        result: Result<BatchGyroRefineResult, String>,
+    },
+}
+
+enum SingleMatchBgMsg {
+    Progress {
+        req_id: u64,
+        progress: f32,
+        stage: String,
+    },
+    DoneBbl {
+        req_id: u64,
+        result: Result<SingleGyroMatchResult<BblQuickMeta>, String>,
+    },
+    DoneLog {
+        req_id: u64,
+        result: Result<SingleGyroMatchResult<FlylogQuickMeta>, String>,
+    },
+    Finished {
+        req_id: u64,
     },
 }
 
@@ -78,14 +117,35 @@ pub struct FpvAudioMuxApp {
     single_bbl: Option<BblQuickMeta>,
     single_log: Option<FlylogQuickMeta>,
     single_external_wav: Option<PathBuf>,
+    single_match_id: u64,
+    single_match_running: bool,
+    single_match_cancel: Arc<AtomicBool>,
+    single_match_rx: Option<Receiver<SingleMatchBgMsg>>,
+    single_match_progress: f32,
+    single_match_stage: String,
+    single_bbl_candidates: Vec<SingleGyroCandidate<BblQuickMeta>>,
+    single_log_candidates: Vec<SingleGyroCandidate<FlylogQuickMeta>>,
+    single_bbl_match_badge: Option<String>,
+    single_log_match_badge: Option<String>,
+    single_bbl_candidates_open: bool,
+    single_log_candidates_open: bool,
 
     // Step 1 — Batch mode (single source of truth)
     batch_folder: String,
+    batch_bbl_folder: String,
+    batch_log_folder: String,
     batch_scan: Option<FolderScanResult>,
     batch_scan_id: u64,
     batch_scanning: bool,
     batch_scan_rx: Option<Receiver<ScanBgMsg>>,
     batch_preview_idx: usize,
+    batch_gyro_id: u64,
+    batch_gyro_scan_gen: u64,
+    batch_gyro_running: bool,
+    batch_gyro_cancel: Arc<AtomicBool>,
+    batch_gyro_rx: Option<Receiver<BatchGyroBgMsg>>,
+    batch_gyro_progress: f32,
+    batch_gyro_stage: String,
 
     // Step 2 — Preview & tuning drawers
     preview_req_id: u64,
@@ -126,6 +186,8 @@ impl FpvAudioMuxApp {
         configure_fonts_and_style(&cc.egui_ctx);
         let config = AppConfig::load_default();
         let batch_folder = config.last_folder.clone().unwrap_or_default();
+        let batch_bbl_folder = config.last_bbl_dir.clone().unwrap_or_default();
+        let batch_log_folder = config.last_log_dir.clone().unwrap_or_default();
         let custom_output_dir = config.last_output_dir.clone().unwrap_or_default();
         let icon_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], crate::ICON_64_RGBA);
         let brand_icon = Some(cc.egui_ctx.load_texture(
@@ -148,12 +210,33 @@ impl FpvAudioMuxApp {
             single_bbl: None,
             single_log: None,
             single_external_wav: None,
+            single_match_id: 0,
+            single_match_running: false,
+            single_match_cancel: Arc::new(AtomicBool::new(false)),
+            single_match_rx: None,
+            single_match_progress: 0.0,
+            single_match_stage: String::new(),
+            single_bbl_candidates: Vec::new(),
+            single_log_candidates: Vec::new(),
+            single_bbl_match_badge: None,
+            single_log_match_badge: None,
+            single_bbl_candidates_open: false,
+            single_log_candidates_open: false,
             batch_folder,
+            batch_bbl_folder,
+            batch_log_folder,
             batch_scan: None,
             batch_scan_id: 0,
             batch_scanning: false,
             batch_scan_rx: None,
             batch_preview_idx: 0,
+            batch_gyro_id: 0,
+            batch_gyro_scan_gen: 0,
+            batch_gyro_running: false,
+            batch_gyro_cancel: Arc::new(AtomicBool::new(false)),
+            batch_gyro_rx: None,
+            batch_gyro_progress: 0.0,
+            batch_gyro_stage: String::new(),
             preview_req_id: 0,
             preview_in_flight: false,
             preview_rx: None,
@@ -197,21 +280,303 @@ impl FpvAudioMuxApp {
         self.save_config_quietly();
     }
 
+    fn non_empty_trimmed(s: &str) -> Option<String> {
+        let tr = s.trim();
+        if tr.is_empty() {
+            None
+        } else {
+            Some(tr.to_string())
+        }
+    }
+
+    fn first_existing_dir<'a>(
+        candidates: impl IntoIterator<Item = Option<&'a str>>,
+    ) -> Option<PathBuf> {
+        for cand in candidates.into_iter().flatten() {
+            let tr = cand.trim();
+            if !tr.is_empty() {
+                let p = PathBuf::from(tr);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    fn single_video_parent_dir(&self) -> Option<String> {
+        self.single_videos
+            .first()
+            .and_then(|v| Path::new(&v.path).parent())
+            .map(|p| p.to_string_lossy().to_string())
+    }
+
+    fn best_dir_for_bbl_dialog(&self) -> Option<PathBuf> {
+        let vid_parent = self.single_video_parent_dir();
+        Self::first_existing_dir([
+            Some(self.batch_bbl_folder.as_str()),
+            self.config.last_bbl_dir.as_deref(),
+            self.config.last_fc_export_dir.as_deref(),
+            vid_parent.as_deref(),
+            Some(self.batch_folder.as_str()),
+            self.config.last_folder.as_deref(),
+        ])
+    }
+
+    fn best_dir_for_log_dialog(&self) -> Option<PathBuf> {
+        let vid_parent = self.single_video_parent_dir();
+        Self::first_existing_dir([
+            Some(self.batch_log_folder.as_str()),
+            self.config.last_log_dir.as_deref(),
+            vid_parent.as_deref(),
+            Some(self.batch_folder.as_str()),
+            self.config.last_folder.as_deref(),
+        ])
+    }
+
+    fn best_dir_for_video_dialog(&self) -> Option<PathBuf> {
+        Self::first_existing_dir([
+            Some(self.batch_folder.as_str()),
+            self.config.last_folder.as_deref(),
+        ])
+    }
+
+    fn invalidate_batch_scan(&mut self) {
+        self.batch_scan_id = self.batch_scan_id.wrapping_add(1);
+        self.batch_scanning = false;
+        self.batch_gyro_id = self.batch_gyro_id.wrapping_add(1);
+        self.batch_gyro_cancel.store(true, Ordering::Relaxed);
+        self.batch_gyro_running = false;
+        self.batch_gyro_progress = 0.0;
+        self.batch_gyro_stage.clear();
+        self.batch_scan = None;
+        self.batch_preview_idx = 0;
+        if self.preview_output.is_some() {
+            self.preview_stale = true;
+        }
+    }
+
+    fn invalidate_single_matches(&mut self) {
+        self.single_match_id = self.single_match_id.wrapping_add(1);
+        self.single_match_cancel.store(true, Ordering::Relaxed);
+        self.single_match_running = false;
+        self.single_match_progress = 0.0;
+        self.single_match_stage.clear();
+        self.single_bbl_candidates.clear();
+        self.single_log_candidates.clear();
+        self.single_bbl_match_badge = None;
+        self.single_log_match_badge = None;
+        self.single_bbl_candidates_open = false;
+        self.single_log_candidates_open = false;
+    }
+
+    fn effective_batch_log_dirs(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let bbl_dir = if matches!(self.config.route_mode, RouteMode::Bbl | RouteMode::Both) {
+            Self::non_empty_trimmed(&self.batch_bbl_folder).map(PathBuf::from)
+        } else {
+            None
+        };
+        let log_dir = if matches!(self.config.route_mode, RouteMode::Log | RouteMode::Both) {
+            Self::non_empty_trimmed(&self.batch_log_folder).map(PathBuf::from)
+        } else {
+            None
+        };
+        (bbl_dir, log_dir)
+    }
+
+    fn on_batch_route_mode_changed(&mut self, ctx: &egui::Context) {
+        let need_rescan = if let Some(ref scan) = self.batch_scan {
+            let vid_dir = Path::new(&scan.folder);
+            let (want_bbl, want_log) = self.effective_batch_log_dirs();
+            let norm_opt = |opt: Option<&Path>| -> Option<PathBuf> {
+                opt.filter(|p| !same_dir_ci(p, vid_dir))
+                    .map(Path::to_path_buf)
+            };
+            let w_bbl = norm_opt(want_bbl.as_deref());
+            let w_log = norm_opt(want_log.as_deref());
+            let cur_bbl = scan.bbl_folder.as_deref().map(Path::new);
+            let cur_log = scan.log_folder.as_deref().map(Path::new);
+            let bbl_changed = match (w_bbl.as_deref(), cur_bbl) {
+                (Some(a), Some(b)) => !same_dir_ci(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            let log_changed = match (w_log.as_deref(), cur_log) {
+                (Some(a), Some(b)) => !same_dir_ci(a, b),
+                (None, None) => false,
+                _ => true,
+            };
+            bbl_changed || log_changed
+        } else {
+            false
+        };
+
+        if need_rescan && Path::new(self.batch_folder.trim()).is_dir() {
+            self.start_batch_scan(ctx);
+        } else if let Some(ref mut scan) = self.batch_scan {
+            for p in &mut scan.pairs {
+                sync_pair_checked_for_route(p, self.config.route_mode);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
-    // File Drop & Selection Ingestion
+    // File Drop & Selection Ingestion (Smart folder classification)
     // -----------------------------------------------------------------------
+
+    fn ingest_dropped_dirs(&mut self, dirs: &[PathBuf], ctx: &egui::Context) {
+        let mut classified: Vec<(PathBuf, DirContentKind)> = Vec::with_capacity(dirs.len());
+        for d in dirs {
+            let kind = inspect_dir_content_kind(d).unwrap_or_default();
+            classified.push((d.clone(), kind));
+        }
+
+        // Case 1: Single mode already has O4 video(s) and user drops 1 pure log folder
+        if self.mode == AppMode::Single
+            && !self.single_videos.is_empty()
+            && classified.len() == 1
+            && !classified[0].1.has_o4_videos
+        {
+            let (dir, kind) = &classified[0];
+            if kind.valid_bbl_count == 0 && kind.valid_log_count == 0 {
+                self.toast = Some((
+                    ACCENT_AMBER,
+                    "该文件夹中未发现 DJI 原片、有效 .bbl 或 .log 日志".into(),
+                ));
+                return;
+            }
+            let dir_str = dir.to_string_lossy().to_string();
+            let (find_bbl, find_log) = match self.config.route_mode {
+                RouteMode::Bbl => {
+                    if kind.valid_bbl_count > 0 {
+                        self.config.last_bbl_dir = Some(dir_str.clone());
+                        (Some(dir.clone()), None)
+                    } else {
+                        self.config.route_mode = RouteMode::Log;
+                        self.config.last_log_dir = Some(dir_str.clone());
+                        (None, Some(dir.clone()))
+                    }
+                }
+                RouteMode::Log => {
+                    if kind.valid_log_count > 0 {
+                        self.config.last_log_dir = Some(dir_str.clone());
+                        (None, Some(dir.clone()))
+                    } else {
+                        self.config.route_mode = RouteMode::Bbl;
+                        self.config.last_bbl_dir = Some(dir_str.clone());
+                        (Some(dir.clone()), None)
+                    }
+                }
+                RouteMode::Both => {
+                    let b = if kind.valid_bbl_count > 0 {
+                        self.config.last_bbl_dir = Some(dir_str.clone());
+                        Some(dir.clone())
+                    } else {
+                        None
+                    };
+                    let l = if kind.valid_log_count > 0 {
+                        self.config.last_log_dir = Some(dir_str.clone());
+                        Some(dir.clone())
+                    } else {
+                        None
+                    };
+                    (b, l)
+                }
+            };
+            self.save_config_quietly();
+            self.start_single_auto_match(find_bbl, find_log, ctx);
+            return;
+        }
+
+        // Case 2: Batch mode (or Single mode with no video yet, or video folders dropped)
+        self.mode = AppMode::Batch;
+        let vid_entry = classified.iter().find(|(_, k)| k.has_o4_videos).cloned();
+        let pure_bbl_entry = classified
+            .iter()
+            .find(|(_, k)| !k.has_o4_videos && k.valid_bbl_count > 0)
+            .cloned();
+        let pure_log_entry = classified
+            .iter()
+            .find(|(_, k)| !k.has_o4_videos && k.valid_log_count > 0)
+            .cloned();
+
+        let mut actions = Vec::new();
+        if let Some((vdir, vkind)) = &vid_entry {
+            self.batch_folder = vdir.to_string_lossy().to_string();
+            self.config.last_folder = Some(self.batch_folder.clone());
+            actions.push(format!("视频目录: {}", vdir.display()));
+            if vkind.valid_bbl_count > 0 && pure_bbl_entry.is_none() {
+                self.batch_bbl_folder.clear();
+                self.config.last_bbl_dir = None;
+            }
+            if vkind.valid_log_count > 0 && pure_log_entry.is_none() {
+                self.batch_log_folder.clear();
+                self.config.last_log_dir = None;
+            }
+        }
+
+        if let Some((bdir, _)) = &pure_bbl_entry {
+            self.batch_bbl_folder = bdir.to_string_lossy().to_string();
+            self.config.last_bbl_dir = Some(self.batch_bbl_folder.clone());
+            actions.push(format!("BBL 目录: {}", bdir.display()));
+            if vid_entry.is_none()
+                && self.config.route_mode == RouteMode::Log
+                && pure_log_entry.is_none()
+            {
+                self.config.route_mode = RouteMode::Bbl;
+            }
+        }
+
+        if let Some((ldir, _)) = &pure_log_entry {
+            self.batch_log_folder = ldir.to_string_lossy().to_string();
+            self.config.last_log_dir = Some(self.batch_log_folder.clone());
+            actions.push(format!("LOG 目录: {}", ldir.display()));
+            if vid_entry.is_none()
+                && self.config.route_mode == RouteMode::Bbl
+                && pure_bbl_entry.is_none()
+            {
+                self.config.route_mode = RouteMode::Log;
+            }
+        }
+
+        if actions.is_empty() {
+            if self.batch_folder.trim().is_empty() {
+                self.batch_folder = dirs[0].to_string_lossy().to_string();
+                self.config.last_folder = Some(self.batch_folder.clone());
+                self.save_config_quietly();
+                self.start_batch_scan(ctx);
+            } else {
+                self.toast = Some((
+                    ACCENT_AMBER,
+                    "拖入的文件夹未发现有效 O4 原片或飞行日志，已保留当前视频目录".into(),
+                ));
+            }
+            return;
+        }
+
+        self.save_config_quietly();
+        if !self.batch_folder.trim().is_empty() && Path::new(self.batch_folder.trim()).is_dir() {
+            self.start_batch_scan(ctx);
+            self.toast = Some((
+                ACCENT_SKY,
+                format!("已识别并更新 {}，正在扫描配对...", actions.join(" · ")),
+            ));
+        } else {
+            self.invalidate_batch_scan();
+            self.toast = Some((
+                ACCENT_SKY,
+                format!("已设置 {}，请再选择或拖入视频目录", actions.join(" · ")),
+            ));
+        }
+    }
 
     fn ingest_dropped_paths(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
         if paths.is_empty() {
             return;
         }
-        // If a single folder (or any directory) is dropped, switch smoothly to Batch Mode and scan it
-        if let Some(dir) = paths.iter().find(|p| p.is_dir()) {
-            self.mode = AppMode::Batch;
-            self.batch_folder = dir.to_string_lossy().to_string();
-            self.config.last_folder = Some(self.batch_folder.clone());
-            self.save_config_quietly();
-            self.start_batch_scan(ctx);
+        let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+        if !dirs.is_empty() {
+            self.ingest_dropped_dirs(&dirs, ctx);
             return;
         }
 
@@ -236,6 +601,9 @@ impl FpvAudioMuxApp {
                     if meta.valid {
                         notes.push(format!("已载入黑匣子 {}", meta.name));
                         self.single_bbl = Some(meta);
+                        self.single_bbl_candidates.clear();
+                        self.single_bbl_match_badge = None;
+                        self.single_bbl_candidates_open = false;
                         if self.config.route_mode == RouteMode::Log && self.single_log.is_none() {
                             self.config.route_mode = RouteMode::Bbl;
                         }
@@ -249,6 +617,9 @@ impl FpvAudioMuxApp {
                     if meta.valid {
                         notes.push(format!("已载入遥控日志 {}", meta.name));
                         self.single_log = Some(meta);
+                        self.single_log_candidates.clear();
+                        self.single_log_match_badge = None;
+                        self.single_log_candidates_open = false;
                         if self.config.route_mode == RouteMode::Bbl && self.single_bbl.is_none() {
                             self.config.route_mode = RouteMode::Log;
                         }
@@ -365,8 +736,11 @@ impl FpvAudioMuxApp {
             }
         }
         self.single_videos = probed;
-        if accepted_new > 0 && self.preview_output.is_some() {
-            self.preview_stale = true;
+        if accepted_new > 0 {
+            self.invalidate_single_matches();
+            if self.preview_output.is_some() {
+                self.preview_stale = true;
+            }
         }
         (accepted_new, warnings)
     }
@@ -389,7 +763,116 @@ impl FpvAudioMuxApp {
     }
 
     // -----------------------------------------------------------------------
-    // Batch Folder Scanning (monotonic req_id prevents out-of-order overwrites)
+    // Single-Video 3D Gyro Auto-Match
+    // -----------------------------------------------------------------------
+
+    fn start_single_auto_match(
+        &mut self,
+        bbl_dir: Option<PathBuf>,
+        log_dir: Option<PathBuf>,
+        ctx: &egui::Context,
+    ) {
+        if self.single_videos.is_empty() {
+            self.toast = Some((ACCENT_AMBER, "请先放入至少 1 个 DJI O4 天空端原片".into()));
+            return;
+        }
+        if self.job_running
+            || self.preview_in_flight
+            || self.batch_gyro_running
+            || self.single_match_running
+        {
+            self.toast = Some((
+                ACCENT_AMBER,
+                "另一个匹配或渲染任务正在运行，请稍候或先取消当前任务".into(),
+            ));
+            return;
+        }
+        if bbl_dir.is_none() && log_dir.is_none() {
+            return;
+        }
+
+        self.single_match_id = self.single_match_id.wrapping_add(1);
+        let req_id = self.single_match_id;
+        self.single_match_cancel = Arc::new(AtomicBool::new(false));
+        self.single_match_running = true;
+        self.single_match_progress = 0.0;
+        self.single_match_stage = "正在准备查找对应日志...".into();
+
+        if bbl_dir.is_some() {
+            self.single_bbl_candidates.clear();
+            self.single_bbl_match_badge = None;
+            self.single_bbl_candidates_open = false;
+        }
+        if log_dir.is_some() {
+            self.single_log_candidates.clear();
+            self.single_log_match_badge = None;
+            self.single_log_candidates_open = false;
+        }
+
+        let mp4_paths: Vec<PathBuf> = self
+            .single_videos
+            .iter()
+            .map(|v| PathBuf::from(&v.path))
+            .collect();
+        let comp_ms = self.config.response_comp_ms;
+        let engine = Arc::clone(&self.engine);
+        let cancel = Arc::clone(&self.single_match_cancel);
+        let (tx, rx) = mpsc::channel();
+        self.single_match_rx = Some(rx);
+        let ctx_c = ctx.clone();
+
+        thread::spawn(move || {
+            let two_steps = bbl_dir.is_some() && log_dir.is_some();
+            if let Some(bd) = bbl_dir {
+                let tx_p = tx.clone();
+                let ctx_p = ctx_c.clone();
+                let res = find_matching_bbl_in_dir(&engine, &mp4_paths, &bd, &cancel, |p, s| {
+                    let prog = if two_steps { p * 0.5 } else { p };
+                    let _ = tx_p.send(SingleMatchBgMsg::Progress {
+                        req_id,
+                        progress: prog,
+                        stage: s,
+                    });
+                    ctx_p.request_repaint();
+                })
+                .map_err(|e| e.to_string());
+                let _ = tx.send(SingleMatchBgMsg::DoneBbl {
+                    req_id,
+                    result: res,
+                });
+                ctx_c.request_repaint();
+            }
+
+            if !cancel.load(Ordering::Relaxed)
+                && let Some(ld) = log_dir
+            {
+                let tx_p = tx.clone();
+                let ctx_p = ctx_c.clone();
+                let res =
+                    find_matching_log_in_dir(&engine, &mp4_paths, &ld, comp_ms, &cancel, |p, s| {
+                        let prog = if two_steps { 0.5 + p * 0.5 } else { p };
+                        let _ = tx_p.send(SingleMatchBgMsg::Progress {
+                            req_id,
+                            progress: prog,
+                            stage: s,
+                        });
+                        ctx_p.request_repaint();
+                    })
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(SingleMatchBgMsg::DoneLog {
+                    req_id,
+                    result: res,
+                });
+                ctx_c.request_repaint();
+            }
+
+            let _ = tx.send(SingleMatchBgMsg::Finished { req_id });
+            ctx_c.request_repaint();
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Batch Folder Scanning & Gyro Refinement (monotonic req_id guards)
     // -----------------------------------------------------------------------
 
     fn start_batch_scan(&mut self, ctx: &egui::Context) {
@@ -398,18 +881,99 @@ impl FpvAudioMuxApp {
             self.toast = Some((ACCENT_AMBER, "请先选择要扫描的素材文件夹".into()));
             return;
         }
-        self.batch_scan_id = self.batch_scan_id.wrapping_add(1);
+        self.invalidate_batch_scan();
         let req_id = self.batch_scan_id;
         self.batch_scanning = true;
-        self.batch_scan = None;
-        self.batch_preview_idx = 0;
 
+        let (bbl_dir_opt, log_dir_opt) = self.effective_batch_log_dirs();
         let (tx, rx) = mpsc::channel();
         self.batch_scan_rx = Some(rx);
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let result = scan_folder_and_pair(Path::new(&folder)).map_err(|e| e.to_string());
+            let result = scan_dirs_and_pair(
+                Path::new(&folder),
+                bbl_dir_opt.as_deref(),
+                log_dir_opt.as_deref(),
+            )
+            .map_err(|e| e.to_string());
             let _ = tx.send(ScanBgMsg::Done { req_id, result });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_batch_gyro_refine(&mut self, full_verify: bool, ctx: &egui::Context) {
+        if self.job_running
+            || self.preview_in_flight
+            || self.batch_scanning
+            || self.single_match_running
+            || self.batch_gyro_running
+        {
+            self.toast = Some((
+                ACCENT_AMBER,
+                "另一个扫描、匹配或渲染任务正在运行，请稍候再试".into(),
+            ));
+            return;
+        }
+        let Some(ref scan) = self.batch_scan else {
+            return;
+        };
+        if scan.pairs.is_empty() {
+            return;
+        }
+
+        self.batch_gyro_id = self.batch_gyro_id.wrapping_add(1);
+        let req_id = self.batch_gyro_id;
+        let scan_gen = self.batch_scan_id;
+        self.batch_gyro_scan_gen = scan_gen;
+        self.batch_gyro_running = true;
+        self.batch_gyro_progress = 0.0;
+        self.batch_gyro_stage = if full_verify {
+            "正在全量核验 3D 陀螺仪指纹...".into()
+        } else {
+            "正在用 3D 陀螺仪精配未确定项...".into()
+        };
+        self.batch_gyro_cancel = Arc::new(AtomicBool::new(false));
+
+        let pairs = scan.pairs.clone();
+        let all_bbls = scan.all_bbls.clone();
+        let all_logs = scan.all_logs.clone();
+        let route_mode = self.config.route_mode;
+        let comp_ms = self.config.response_comp_ms;
+        let engine = Arc::clone(&self.engine);
+        let cancel = Arc::clone(&self.batch_gyro_cancel);
+        let (tx, rx) = mpsc::channel();
+        self.batch_gyro_rx = Some(rx);
+        let ctx_c = ctx.clone();
+
+        thread::spawn(move || {
+            let tx_p = tx.clone();
+            let ctx_p = ctx_c.clone();
+            let res = refine_batch_pairs_with_gyro(
+                &engine,
+                &pairs,
+                &all_bbls,
+                &all_logs,
+                route_mode,
+                full_verify,
+                comp_ms,
+                &cancel,
+                move |progress, stage| {
+                    let _ = tx_p.send(BatchGyroBgMsg::Progress {
+                        req_id,
+                        scan_gen,
+                        progress,
+                        stage,
+                    });
+                    ctx_p.request_repaint();
+                },
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BatchGyroBgMsg::Done {
+                req_id,
+                scan_gen,
+                full_verify,
+                result: res,
+            });
             ctx_c.request_repaint();
         });
     }
@@ -490,6 +1054,13 @@ impl FpvAudioMuxApp {
             self.toast = Some((
                 ACCENT_AMBER,
                 "正式视频注音任务正在运行，完成后即可试听".into(),
+            ));
+            return;
+        }
+        if self.single_match_running || self.batch_gyro_running {
+            self.toast = Some((
+                ACCENT_AMBER,
+                "陀螺仪指纹匹配正在运行，请等待或取消后再试听".into(),
             ));
             return;
         }
@@ -611,6 +1182,13 @@ impl FpvAudioMuxApp {
             ));
             return;
         }
+        if self.single_match_running || self.batch_gyro_running {
+            self.toast = Some((
+                ACCENT_AMBER,
+                "陀螺仪指纹匹配正在运行，请等待或先取消后再开始生成".into(),
+            ));
+            return;
+        }
         let items = match self.build_pipeline_items() {
             Ok(v) => v,
             Err(msg) => {
@@ -683,14 +1261,17 @@ impl FpvAudioMuxApp {
                 self.batch_scanning = false;
                 match result {
                     Ok(mut scan) => {
-                        // Auto-align route_mode when folder only contains one log family
-                        if scan.all_bbls.is_empty()
+                        // Auto-align route_mode only in same-folder mode when folder has 1 log kind
+                        let same_dir_scan = scan.bbl_folder.is_none() && scan.log_folder.is_none();
+                        if same_dir_scan
+                            && scan.all_bbls.is_empty()
                             && !scan.all_logs.is_empty()
                             && self.config.route_mode == RouteMode::Bbl
                         {
                             self.config.route_mode = RouteMode::Log;
                             self.save_config_quietly();
-                        } else if scan.all_logs.is_empty()
+                        } else if same_dir_scan
+                            && scan.all_logs.is_empty()
                             && !scan.all_bbls.is_empty()
                             && self.config.route_mode == RouteMode::Log
                         {
@@ -699,11 +1280,7 @@ impl FpvAudioMuxApp {
                         }
                         // Ensure default checked state matches active route_mode
                         for p in &mut scan.pairs {
-                            p.checked = match self.config.route_mode {
-                                RouteMode::Bbl => p.bbl_confident,
-                                RouteMode::Log => p.log_confident,
-                                RouteMode::Both => p.bbl_confident || p.log_confident,
-                            };
+                            sync_pair_checked_for_route(p, self.config.route_mode);
                         }
                         let checked_n = scan.pairs.iter().filter(|p| p.checked).count();
                         let merged_n = scan.pairs.iter().filter(|p| p.video.is_merged).count();
@@ -720,6 +1297,9 @@ impl FpvAudioMuxApp {
                         if merged_n > 0 {
                             msg.push_str(&format!("，其中自动合并 {} 组 >4GB 分段", merged_n));
                         }
+                        if scan.bbl_folder.is_some() || scan.log_folder.is_some() {
+                            msg.push_str("（已启用跨目录扫描）");
+                        }
                         self.toast = Some((ACCENT_GREEN, msg));
                         self.batch_scan = Some(scan);
                         self.batch_preview_idx = first_prev;
@@ -729,6 +1309,174 @@ impl FpvAudioMuxApp {
                     }
                     Err(e) => {
                         self.toast = Some((ACCENT_RED, format!("扫描文件夹失败: {e}")));
+                    }
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.batch_gyro_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    BatchGyroBgMsg::Progress {
+                        req_id,
+                        scan_gen,
+                        progress,
+                        stage,
+                    } => {
+                        if req_id != self.batch_gyro_id || scan_gen != self.batch_scan_id {
+                            continue;
+                        }
+                        self.batch_gyro_progress = progress.clamp(0.0, 1.0);
+                        self.batch_gyro_stage = stage;
+                    }
+                    BatchGyroBgMsg::Done {
+                        req_id,
+                        scan_gen,
+                        full_verify,
+                        result,
+                    } => {
+                        if req_id != self.batch_gyro_id || scan_gen != self.batch_scan_id {
+                            continue;
+                        }
+                        self.batch_gyro_running = false;
+                        match result {
+                            Ok(res) => {
+                                if res.cancelled {
+                                    self.toast = Some((
+                                        ACCENT_AMBER,
+                                        "已取消陀螺仪精配，原有列表配对保持不变".into(),
+                                    ));
+                                    continue;
+                                }
+                                if res.processed_videos == 0 {
+                                    self.toast = Some((
+                                        ACCENT_SKY,
+                                        "当前路线下所有视频均已确定配对，无需额外精配".into(),
+                                    ));
+                                    continue;
+                                }
+                                let mut preview_touched = false;
+                                if let Some(ref mut scan) = self.batch_scan {
+                                    for upd in &res.updates {
+                                        if let Some(pair) = scan.pairs.get_mut(upd.pair_idx) {
+                                            if upd.bbl_updated {
+                                                pair.bbl = upd.bbl.clone();
+                                                pair.bbl_confident = pair.bbl.is_some();
+                                                pair.bbl_gyro_corr = upd.bbl_corr;
+                                            }
+                                            if upd.log_updated {
+                                                pair.log = upd.log.clone();
+                                                pair.log_confident = pair.log.is_some();
+                                                pair.log_gyro_corr = upd.log_corr;
+                                            }
+                                            sync_pair_checked_for_route(
+                                                pair,
+                                                self.config.route_mode,
+                                            );
+                                            rebuild_batch_pair_note(
+                                                pair,
+                                                upd.bbl_note.as_deref(),
+                                                upd.log_note.as_deref(),
+                                            );
+                                            if upd.pair_idx == self.batch_preview_idx {
+                                                preview_touched = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if preview_touched && self.preview_output.is_some() {
+                                    self.preview_stale = true;
+                                }
+                                let tone = if res.still_unmatched_count == 0 {
+                                    ACCENT_GREEN
+                                } else {
+                                    ACCENT_AMBER
+                                };
+                                let prefix = if full_verify {
+                                    "全量陀螺仪核验完成"
+                                } else {
+                                    "陀螺仪精配完成"
+                                };
+                                self.toast = Some((
+                                    tone,
+                                    format!(
+                                        "{prefix}：处理 {} 组，锁定 {} 组，未匹配 {} 组",
+                                        res.processed_videos,
+                                        res.locked_count,
+                                        res.still_unmatched_count
+                                    ),
+                                ));
+                            }
+                            Err(e) => {
+                                self.toast = Some((ACCENT_RED, format!("陀螺仪精配失败: {e}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.single_match_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    SingleMatchBgMsg::Progress {
+                        req_id,
+                        progress,
+                        stage,
+                    } => {
+                        if req_id != self.single_match_id {
+                            continue;
+                        }
+                        self.single_match_progress = progress.clamp(0.0, 1.0);
+                        self.single_match_stage = stage;
+                    }
+                    SingleMatchBgMsg::DoneBbl { req_id, result } => {
+                        if req_id != self.single_match_id {
+                            continue;
+                        }
+                        let has_preview = self.preview_output.is_some();
+                        apply_single_match_result(
+                            "BBL",
+                            ".bbl",
+                            result,
+                            SingleMatchSlot {
+                                target: &mut self.single_bbl,
+                                candidates: &mut self.single_bbl_candidates,
+                                badge: &mut self.single_bbl_match_badge,
+                                open: &mut self.single_bbl_candidates_open,
+                                preview_stale: &mut self.preview_stale,
+                                has_preview,
+                                toast: &mut self.toast,
+                            },
+                            |m| &m.name,
+                        );
+                    }
+                    SingleMatchBgMsg::DoneLog { req_id, result } => {
+                        if req_id != self.single_match_id {
+                            continue;
+                        }
+                        let has_preview = self.preview_output.is_some();
+                        apply_single_match_result(
+                            "LOG",
+                            ".log",
+                            result,
+                            SingleMatchSlot {
+                                target: &mut self.single_log,
+                                candidates: &mut self.single_log_candidates,
+                                badge: &mut self.single_log_match_badge,
+                                open: &mut self.single_log_candidates_open,
+                                preview_stale: &mut self.preview_stale,
+                                has_preview,
+                                toast: &mut self.toast,
+                            },
+                            |m| &m.name,
+                        );
+                    }
+                    SingleMatchBgMsg::Finished { req_id } => {
+                        if req_id != self.single_match_id {
+                            continue;
+                        }
+                        self.single_match_running = false;
                     }
                 }
             }
@@ -930,12 +1678,11 @@ impl FpvAudioMuxApp {
                             )
                             .clicked()
                         {
-                            let def_dir = if !self.batch_folder.trim().is_empty() {
-                                Some(self.batch_folder.as_str())
-                            } else {
-                                self.config.last_fc_export_dir.as_deref()
-                            };
-                            self.fc_modal.open_with_default_dir(def_dir, ctx);
+                            let def_dir = self.best_dir_for_bbl_dialog();
+                            self.fc_modal.open_with_default_dir(
+                                def_dir.as_deref().and_then(|p| p.to_str()),
+                                ctx,
+                            );
                         }
                     });
                 });
@@ -978,6 +1725,7 @@ impl FpvAudioMuxApp {
                             self.single_bbl = None;
                             self.single_log = None;
                             self.single_external_wav = None;
+                            self.invalidate_single_matches();
                             self.preview_req_id = self.preview_req_id.wrapping_add(1);
                             self.preview_in_flight = false;
                             self.preview_output = None;
@@ -1103,6 +1851,7 @@ impl FpvAudioMuxApp {
                                 if !self.single_videos.is_empty() && ui.small_button("清空").clicked()
                                 {
                                     self.single_videos.clear();
+                                    self.invalidate_single_matches();
                                     self.preview_stale = self.preview_output.is_some();
                                 }
                                 if ui.small_button("+ 添加视频").clicked()
@@ -1153,6 +1902,7 @@ impl FpvAudioMuxApp {
                             }
                             if let Some(rm) = remove_idx {
                                 self.single_videos.remove(rm);
+                                self.invalidate_single_matches();
                                 self.preview_stale = self.preview_output.is_some();
                             }
                             if let Some(v0) = self.single_videos.first() {
@@ -1176,6 +1926,11 @@ impl FpvAudioMuxApp {
 
                     // Right column: Flight log & route selector
                     subcard_frame().show(&mut cols[1], |ui| {
+                        let busy_single = self.job_running
+                            || self.preview_in_flight
+                            || self.single_match_running
+                            || self.batch_gyro_running;
+
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("声音来源与日志").strong().color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1195,37 +1950,21 @@ impl FpvAudioMuxApp {
                         });
                         ui.add_space(6.0);
 
-                        // BBL row
+                        // BBL row (buttons placed right-to-left first so 840px layout never clips)
                         if matches!(self.config.route_mode, RouteMode::Bbl | RouteMode::Both) {
+                            let mut pick_bbl_dir: Option<PathBuf> = None;
                             ui.horizontal(|ui| {
-                                badge(ui, "BBL", ACCENT_SKY, ACCENT_SKY_DIM);
-                                if let Some(ref b) = self.single_bbl {
-                                    let dur_s = b
-                                        .duration_s
-                                        .map(format_duration)
-                                        .unwrap_or_else(|| "时长待解码".into());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} ({} · {})",
-                                            b.name,
-                                            dur_s,
-                                            format_bytes(b.size)
-                                        ))
-                                        .size(12.5),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("未选择黑匣子 .bbl 文件")
-                                            .color(TEXT_MUTED)
-                                            .size(12.5),
-                                    );
-                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if self.single_bbl.is_some() && ui.small_button("×").clicked() {
+                                    if self.single_bbl.is_some()
+                                        && ui.add_enabled(!busy_single, egui::Button::new("×").small()).clicked()
+                                    {
                                         self.single_bbl = None;
+                                        self.single_bbl_match_badge = None;
                                         self.preview_stale = self.preview_output.is_some();
                                     }
-                                    if ui.small_button("选择").clicked()
+                                    if ui
+                                        .add_enabled(!busy_single, egui::Button::new("选择").small())
+                                        .clicked()
                                         && let Some(f) = rfd::FileDialog::new()
                                             .set_title("选择黑匣子日志 (.bbl)")
                                             .add_filter("Betaflight Blackbox", &["bbl", "bfl"])
@@ -1233,42 +1972,109 @@ impl FpvAudioMuxApp {
                                     {
                                         self.ingest_dropped_paths(&[f], ctx);
                                     }
+                                    let can_auto = !self.single_videos.is_empty() && !busy_single;
+                                    let hover_txt = if self.single_videos.is_empty() {
+                                        "请先放入至少 1 个 DJI 原片后再自动查找"
+                                    } else {
+                                        "选择一个黑匣子文件夹，用 3D 陀螺仪指纹自动找出对应 .bbl"
+                                    };
+                                    if ui
+                                        .add_enabled(can_auto, egui::Button::new("从目录自动找").small())
+                                        .on_hover_text(hover_txt)
+                                        .on_disabled_hover_text(hover_txt)
+                                        .clicked()
+                                    {
+                                        let mut dlg = rfd::FileDialog::new()
+                                            .set_title("选择包含黑匣子日志 (.bbl) 的文件夹");
+                                        if let Some(d) = self.best_dir_for_bbl_dialog() {
+                                            dlg = dlg.set_directory(d);
+                                        }
+                                        pick_bbl_dir = dlg.pick_folder();
+                                    }
+
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        badge(ui, "BBL", ACCENT_SKY, ACCENT_SKY_DIM);
+                                        if let Some(ref b_tag) = self.single_bbl_match_badge {
+                                            badge(ui, b_tag, ACCENT_GREEN, ACCENT_GREEN_BG);
+                                        }
+                                        if let Some(ref b) = self.single_bbl {
+                                            let dur_s = b
+                                                .duration_s
+                                                .map(format_duration)
+                                                .unwrap_or_else(|| "时长待解码".into());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} ({} · {})",
+                                                        b.name,
+                                                        dur_s,
+                                                        format_bytes(b.size)
+                                                    ))
+                                                    .size(12.5),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&b.path);
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("未选择黑匣子 .bbl 文件")
+                                                        .color(TEXT_MUTED)
+                                                        .size(12.5),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
                                 });
                             });
+                            if let Some(dir) = pick_bbl_dir {
+                                self.config.last_bbl_dir =
+                                    Some(dir.to_string_lossy().to_string());
+                                self.save_config_quietly();
+                                self.start_single_auto_match(Some(dir), None, ctx);
+                            }
+
+                            if !self.single_bbl_candidates.is_empty() {
+                                let sel_idx = render_single_candidate_picker(
+                                    ui,
+                                    "BBL 候选结果",
+                                    &mut self.single_bbl_candidates_open,
+                                    &self.single_bbl_candidates,
+                                    self.single_bbl.as_ref().map(|b| b.path.as_str()),
+                                    |m| (m.name.as_str(), m.duration_s, m.path.as_str()),
+                                );
+                                if let Some(ci) = sel_idx
+                                    && let Some(cand) = self.single_bbl_candidates.get(ci)
+                                {
+                                    self.single_bbl = Some(cand.meta.clone());
+                                    self.single_bbl_match_badge = Some(format!(
+                                        "陀螺仪 r={:.3}",
+                                        cand.score.correlation
+                                    ));
+                                    if self.preview_output.is_some() {
+                                        self.preview_stale = true;
+                                    }
+                                }
+                            }
                         }
 
                         // LOG row
                         if matches!(self.config.route_mode, RouteMode::Log | RouteMode::Both) {
                             ui.add_space(4.0);
+                            let mut pick_log_dir: Option<PathBuf> = None;
                             ui.horizontal(|ui| {
-                                badge(ui, "LOG", ACCENT_AMBER, ACCENT_AMBER_BG);
-                                if let Some(ref l) = self.single_log {
-                                    let dur_s = l
-                                        .duration_s
-                                        .map(format_duration)
-                                        .unwrap_or_else(|| "未知".into());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} ({} · {})",
-                                            l.name,
-                                            dur_s,
-                                            format_bytes(l.size)
-                                        ))
-                                        .size(12.5),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("未选择遥控器 .log 文件")
-                                            .color(TEXT_MUTED)
-                                            .size(12.5),
-                                    );
-                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if self.single_log.is_some() && ui.small_button("×").clicked() {
+                                    if self.single_log.is_some()
+                                        && ui.add_enabled(!busy_single, egui::Button::new("×").small()).clicked()
+                                    {
                                         self.single_log = None;
+                                        self.single_log_match_badge = None;
                                         self.preview_stale = self.preview_output.is_some();
                                     }
-                                    if ui.small_button("选择").clicked()
+                                    if ui
+                                        .add_enabled(!busy_single, egui::Button::new("选择").small())
+                                        .clicked()
                                         && let Some(f) = rfd::FileDialog::new()
                                             .set_title("选择 EdgeTX 遥控日志 (.log)")
                                             .add_filter("EdgeTX Flylog", &["log"])
@@ -1276,7 +2082,115 @@ impl FpvAudioMuxApp {
                                     {
                                         self.ingest_dropped_paths(&[f], ctx);
                                     }
+                                    let can_auto = !self.single_videos.is_empty() && !busy_single;
+                                    let hover_txt = if self.single_videos.is_empty() {
+                                        "请先放入至少 1 个 DJI 原片后再自动查找"
+                                    } else {
+                                        "选择一个遥控日志文件夹，用摇杆-陀螺仪 3D 指纹自动找出对应 .log"
+                                    };
+                                    if ui
+                                        .add_enabled(can_auto, egui::Button::new("从目录自动找").small())
+                                        .on_hover_text(hover_txt)
+                                        .on_disabled_hover_text(hover_txt)
+                                        .clicked()
+                                    {
+                                        let mut dlg = rfd::FileDialog::new()
+                                            .set_title("选择包含遥控日志 (.log) 的文件夹");
+                                        if let Some(d) = self.best_dir_for_log_dialog() {
+                                            dlg = dlg.set_directory(d);
+                                        }
+                                        pick_log_dir = dlg.pick_folder();
+                                    }
+
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        badge(ui, "LOG", ACCENT_AMBER, ACCENT_AMBER_BG);
+                                        if let Some(ref l_tag) = self.single_log_match_badge {
+                                            badge(ui, l_tag, ACCENT_GREEN, ACCENT_GREEN_BG);
+                                        }
+                                        if let Some(ref l) = self.single_log {
+                                            let dur_s = l
+                                                .duration_s
+                                                .map(format_duration)
+                                                .unwrap_or_else(|| "未知".into());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{} ({} · {})",
+                                                        l.name,
+                                                        dur_s,
+                                                        format_bytes(l.size)
+                                                    ))
+                                                    .size(12.5),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&l.path);
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("未选择遥控器 .log 文件")
+                                                        .color(TEXT_MUTED)
+                                                        .size(12.5),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
                                 });
+                            });
+                            if let Some(dir) = pick_log_dir {
+                                self.config.last_log_dir =
+                                    Some(dir.to_string_lossy().to_string());
+                                self.save_config_quietly();
+                                self.start_single_auto_match(None, Some(dir), ctx);
+                            }
+
+                            if !self.single_log_candidates.is_empty() {
+                                let sel_idx = render_single_candidate_picker(
+                                    ui,
+                                    "LOG 候选结果",
+                                    &mut self.single_log_candidates_open,
+                                    &self.single_log_candidates,
+                                    self.single_log.as_ref().map(|l| l.path.as_str()),
+                                    |m| (m.name.as_str(), m.duration_s, m.path.as_str()),
+                                );
+                                if let Some(ci) = sel_idx
+                                    && let Some(cand) = self.single_log_candidates.get(ci)
+                                {
+                                    self.single_log = Some(cand.meta.clone());
+                                    self.single_log_match_badge = Some(format!(
+                                        "陀螺仪 r={:.3}",
+                                        cand.score.correlation
+                                    ));
+                                    if self.preview_output.is_some() {
+                                        self.preview_stale = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if self.single_match_running {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.add(
+                                    egui::ProgressBar::new(self.single_match_progress)
+                                        .desired_width(110.0)
+                                        .desired_height(8.0)
+                                        .fill(ACCENT_SKY),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.single_match_stage)
+                                            .color(ACCENT_SKY)
+                                            .size(11.5),
+                                    )
+                                    .truncate(),
+                                );
+                                if ui.small_button("取消").clicked() {
+                                    self.single_match_cancel.store(true, Ordering::Relaxed);
+                                    self.single_match_stage = "正在安全取消查找...".into();
+                                }
                             });
                         }
 
@@ -1310,61 +2224,226 @@ impl FpvAudioMuxApp {
                 ui,
                 "第 1 步",
                 "扫描素材文件夹并智能配对",
-                "自动合并 DJI >4GB 分段，用匈牙利算法全局最优匹配日志",
+                "支持视频与日志分离目录，自动合并 >4GB 分段并可一键 3D 陀螺仪精配",
             );
             ui.add_space(10.0);
 
+            let busy_batch = self.batch_scanning
+                || self.batch_gyro_running
+                || self.job_running
+                || self.preview_in_flight
+                || self.single_match_running;
+
+            // Route selector row placed at top so log directory rows dynamically match route
+            let mut route_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("批量路线：").color(TEXT_SECONDARY).size(12.5));
+                ui.add_enabled_ui(!busy_batch, |ui| {
+                    for r in [RouteMode::Bbl, RouteMode::Log, RouteMode::Both] {
+                        if ui
+                            .selectable_label(self.config.route_mode == r, r.label())
+                            .clicked()
+                            && self.config.route_mode != r
+                        {
+                            self.config.route_mode = r;
+                            route_changed = true;
+                        }
+                    }
+                });
+            });
+            if route_changed {
+                self.mark_audio_params_changed();
+                self.on_batch_route_mode_changed(ctx);
+            }
+
+            ui.add_space(8.0);
+
+            // Row 1: Video Directory
             ui.horizontal(|ui| {
-                ui.label(RichText::new("素材目录：").color(TEXT_SECONDARY));
-                let te = ui.add(
-                    egui::TextEdit::singleline(&mut self.batch_folder)
-                        .desired_width((ui.available_width() - 310.0).max(200.0))
-                        .hint_text("可直接拖入整个飞行素材文件夹..."),
-                );
-                if te.changed() {
-                    // Invalidate stale scan immediately when directory path changes so old pairs
-                    // from a previous folder can never be executed by mistake.
-                    self.batch_scan_id = self.batch_scan_id.wrapping_add(1);
-                    self.batch_scanning = false;
-                    self.batch_scan = None;
-                    self.batch_preview_idx = 0;
-                    if self.preview_output.is_some() {
-                        self.preview_stale = true;
+                ui.label(RichText::new("视频目录：").color(TEXT_SECONDARY));
+                let mut te_changed = false;
+                let mut browse_clicked = false;
+                let mut scan_clicked = false;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let scan_btn = egui::Button::new(RichText::new("扫描并配对").strong())
+                        .fill(ACCENT_SKY_DIM)
+                        .stroke(Stroke::new(1.0, ACCENT_SKY));
+                    if ui.add_enabled(!busy_batch, scan_btn).clicked() {
+                        scan_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!busy_batch, egui::Button::new("浏览目录..."))
+                        .clicked()
+                    {
+                        browse_clicked = true;
+                    }
+                    let te = ui.add_enabled(
+                        !busy_batch,
+                        egui::TextEdit::singleline(&mut self.batch_folder)
+                            .desired_width(ui.available_width().max(120.0))
+                            .hint_text("可直接拖入飞行视频目录或整目录（最多向下扫 2 层）..."),
+                    );
+                    te_changed = te.changed();
+                });
+
+                if te_changed {
+                    self.invalidate_batch_scan();
+                    self.config.last_folder = Self::non_empty_trimmed(&self.batch_folder);
+                    self.save_config_quietly();
+                }
+                if browse_clicked {
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("选择包含 DJI O4 原片的视频目录");
+                    if let Some(d) = self.best_dir_for_video_dialog() {
+                        dlg = dlg.set_directory(d);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        self.batch_folder = dir.to_string_lossy().to_string();
+                        self.config.last_folder = Some(self.batch_folder.clone());
+                        self.save_config_quietly();
+                        self.start_batch_scan(ctx);
                     }
                 }
-                if ui.button("浏览目录...").clicked()
-                    && let Some(dir) = rfd::FileDialog::new()
-                        .set_title("选择包含 O4 原片和日志的素材文件夹")
-                        .pick_folder()
-                {
-                    self.batch_folder = dir.to_string_lossy().to_string();
-                    self.config.last_folder = Some(self.batch_folder.clone());
-                    self.save_config_quietly();
-                    self.start_batch_scan(ctx);
-                }
-                let scan_btn = egui::Button::new(RichText::new("扫描并配对").strong())
-                    .fill(ACCENT_SKY_DIM)
-                    .stroke(Stroke::new(1.0, ACCENT_SKY));
-                if ui.add_enabled(!self.batch_scanning, scan_btn).clicked() {
-                    self.config.last_folder = Some(self.batch_folder.clone());
+                if scan_clicked {
+                    self.config.last_folder = Self::non_empty_trimmed(&self.batch_folder);
                     self.save_config_quietly();
                     self.start_batch_scan(ctx);
                 }
             });
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("批量路线：").color(TEXT_SECONDARY).size(12.5));
-                for r in [RouteMode::Bbl, RouteMode::Log, RouteMode::Both] {
-                    if ui
-                        .selectable_label(self.config.route_mode == r, r.label())
-                        .clicked()
-                    {
-                        self.config.route_mode = r;
-                        self.mark_audio_params_changed();
+            // Row 2 (optional): BBL Directory when Bbl | Both
+            if matches!(self.config.route_mode, RouteMode::Bbl | RouteMode::Both) {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("BBL 目录：").color(TEXT_SECONDARY));
+                    let mut te_changed = false;
+                    let mut clear_clicked = false;
+                    let mut browse_clicked = false;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.batch_bbl_folder.trim().is_empty()
+                            && ui
+                                .add_enabled(!busy_batch, egui::Button::new("清空"))
+                                .on_hover_text("清空后恢复从视频目录加载 .bbl")
+                                .clicked()
+                        {
+                            clear_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy_batch, egui::Button::new("浏览目录..."))
+                            .clicked()
+                        {
+                            browse_clicked = true;
+                        }
+                        let te = ui.add_enabled(
+                            !busy_batch,
+                            egui::TextEdit::singleline(&mut self.batch_bbl_folder)
+                                .desired_width(ui.available_width().max(120.0))
+                                .hint_text("留空则同视频目录（也可单独指定黑匣子文件夹）"),
+                        );
+                        te_changed = te.changed();
+                    });
+
+                    if te_changed {
+                        self.invalidate_batch_scan();
+                        self.config.last_bbl_dir = Self::non_empty_trimmed(&self.batch_bbl_folder);
+                        self.save_config_quietly();
                     }
-                }
-            });
+                    if clear_clicked {
+                        self.batch_bbl_folder.clear();
+                        self.config.last_bbl_dir = None;
+                        self.save_config_quietly();
+                        if Path::new(self.batch_folder.trim()).is_dir() {
+                            self.start_batch_scan(ctx);
+                        } else {
+                            self.invalidate_batch_scan();
+                        }
+                    }
+                    if browse_clicked {
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_title("选择独立黑匣子 (.bbl) 文件夹");
+                        if let Some(d) = self.best_dir_for_bbl_dialog() {
+                            dlg = dlg.set_directory(d);
+                        }
+                        if let Some(dir) = dlg.pick_folder() {
+                            self.batch_bbl_folder = dir.to_string_lossy().to_string();
+                            self.config.last_bbl_dir = Some(self.batch_bbl_folder.clone());
+                            self.save_config_quietly();
+                            if Path::new(self.batch_folder.trim()).is_dir() {
+                                self.start_batch_scan(ctx);
+                            } else {
+                                self.invalidate_batch_scan();
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Row 3 (optional): LOG Directory when Log | Both
+            if matches!(self.config.route_mode, RouteMode::Log | RouteMode::Both) {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("LOG 目录：").color(TEXT_SECONDARY));
+                    let mut te_changed = false;
+                    let mut clear_clicked = false;
+                    let mut browse_clicked = false;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !self.batch_log_folder.trim().is_empty()
+                            && ui
+                                .add_enabled(!busy_batch, egui::Button::new("清空"))
+                                .on_hover_text("清空后恢复从视频目录加载 .log")
+                                .clicked()
+                        {
+                            clear_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!busy_batch, egui::Button::new("浏览目录..."))
+                            .clicked()
+                        {
+                            browse_clicked = true;
+                        }
+                        let te = ui.add_enabled(
+                            !busy_batch,
+                            egui::TextEdit::singleline(&mut self.batch_log_folder)
+                                .desired_width(ui.available_width().max(120.0))
+                                .hint_text("留空则同视频目录（也可单独指定遥控日志文件夹）"),
+                        );
+                        te_changed = te.changed();
+                    });
+
+                    if te_changed {
+                        self.invalidate_batch_scan();
+                        self.config.last_log_dir = Self::non_empty_trimmed(&self.batch_log_folder);
+                        self.save_config_quietly();
+                    }
+                    if clear_clicked {
+                        self.batch_log_folder.clear();
+                        self.config.last_log_dir = None;
+                        self.save_config_quietly();
+                        if Path::new(self.batch_folder.trim()).is_dir() {
+                            self.start_batch_scan(ctx);
+                        } else {
+                            self.invalidate_batch_scan();
+                        }
+                    }
+                    if browse_clicked {
+                        let mut dlg = rfd::FileDialog::new()
+                            .set_title("选择独立遥控日志 (.log) 文件夹");
+                        if let Some(d) = self.best_dir_for_log_dialog() {
+                            dlg = dlg.set_directory(d);
+                        }
+                        if let Some(dir) = dlg.pick_folder() {
+                            self.batch_log_folder = dir.to_string_lossy().to_string();
+                            self.config.last_log_dir = Some(self.batch_log_folder.clone());
+                            self.save_config_quietly();
+                            if Path::new(self.batch_folder.trim()).is_dir() {
+                                self.start_batch_scan(ctx);
+                            } else {
+                                self.invalidate_batch_scan();
+                            }
+                        }
+                    }
+                });
+            }
 
             if self.batch_scanning {
                 ui.add_space(10.0);
@@ -1403,11 +2482,22 @@ impl FpvAudioMuxApp {
             let skipped_v = scan_snapshot.skipped.videos.len();
             let skipped_b = scan_snapshot.skipped.bbls.len();
             let skipped_l = scan_snapshot.skipped.logs.len();
+            let uncertain_n = scan_snapshot
+                .pairs
+                .iter()
+                .filter(|p| match self.config.route_mode {
+                    RouteMode::Bbl => !p.bbl_confident,
+                    RouteMode::Log => !p.log_confident,
+                    RouteMode::Both => !p.bbl_confident || !p.log_confident,
+                })
+                .count();
+            let pair_count = scan_snapshot.pairs.len();
 
-            // Action toolbar
+            // Action toolbar + 3D gyro refinement controls (wraps cleanly at 840px)
             let mut select_all = false;
             let mut select_none = false;
-            ui.horizontal(|ui| {
+            let mut refine_req: Option<bool> = None;
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("全选已匹配").clicked() {
                     select_all = true;
                 }
@@ -1417,14 +2507,67 @@ impl FpvAudioMuxApp {
                 ui.label(
                     RichText::new(format!(
                         "共 {} 组视频 · {} 个有效 BBL · {} 个有效 LOG",
-                        scan_snapshot.pairs.len(),
+                        pair_count,
                         all_bbls.len(),
                         all_logs.len()
                     ))
                     .color(TEXT_MUTED)
                     .size(12.0),
                 );
+
+                if self.batch_gyro_running {
+                    ui.separator();
+                    ui.spinner();
+                    ui.add(
+                        egui::ProgressBar::new(self.batch_gyro_progress)
+                            .desired_width(90.0)
+                            .desired_height(8.0)
+                            .fill(ACCENT_SKY),
+                    );
+                    ui.label(
+                        RichText::new(&self.batch_gyro_stage)
+                            .color(ACCENT_SKY)
+                            .size(11.5),
+                    );
+                    if ui.small_button("取消精配").clicked() {
+                        self.batch_gyro_cancel.store(true, Ordering::Relaxed);
+                        self.batch_gyro_stage = "正在安全停止精配...".into();
+                    }
+                } else if pair_count > 0 {
+                    ui.separator();
+                    let can_gyro = !busy_batch;
+                    if uncertain_n > 0 {
+                        let refine_btn = egui::Button::new(
+                            RichText::new(format!("陀螺仪精配未确定项 ({uncertain_n})"))
+                                .strong()
+                                .size(12.0),
+                        )
+                        .fill(ACCENT_AMBER_BG)
+                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                        .small();
+                        if ui
+                            .add_enabled(can_gyro, refine_btn)
+                            .on_hover_text(
+                                "对未匹配或待核对视频读取 O4 陀螺仪并做 3D 指纹精配（1 对 1 全局最优）",
+                            )
+                            .clicked()
+                        {
+                            refine_req = Some(false);
+                        }
+                    }
+                    if ui
+                        .add_enabled(can_gyro, egui::Button::new("全量陀螺仪核验").small())
+                        .on_hover_text("用 3D 陀螺仪指纹重新核验列表内全部视频与日志配对")
+                        .clicked()
+                    {
+                        refine_req = Some(true);
+                    }
+                }
             });
+
+            if let Some(full_verify) = refine_req {
+                self.start_batch_gyro_refine(full_verify, ctx);
+            }
 
             let mut split_request: Option<usize> = None;
 
@@ -1482,11 +2625,44 @@ impl FpvAudioMuxApp {
                                             ui.checkbox(&mut pair.checked, "");
                                             ui.vertical(|ui| {
                                                 ui.horizontal(|ui| {
-                                                    let has_any_log =
-                                                        pair.bbl.is_some() || pair.log.is_some();
-                                                    let is_conf =
-                                                        pair.bbl_confident || pair.log_confident;
-                                                    if is_conf {
+                                                    let has_any_log = match self.config.route_mode
+                                                    {
+                                                        RouteMode::Bbl => pair.bbl.is_some(),
+                                                        RouteMode::Log => pair.log.is_some(),
+                                                        RouteMode::Both => {
+                                                            pair.bbl.is_some()
+                                                                || pair.log.is_some()
+                                                        }
+                                                    };
+                                                    let is_conf = match self.config.route_mode {
+                                                        RouteMode::Bbl => pair.bbl_confident,
+                                                        RouteMode::Log => pair.log_confident,
+                                                        RouteMode::Both => {
+                                                            pair.bbl_confident
+                                                                || pair.log_confident
+                                                        }
+                                                    };
+                                                    let has_gyro_lock = match self.config.route_mode
+                                                    {
+                                                        RouteMode::Bbl => {
+                                                            pair.bbl_gyro_corr.is_some()
+                                                        }
+                                                        RouteMode::Log => {
+                                                            pair.log_gyro_corr.is_some()
+                                                        }
+                                                        RouteMode::Both => {
+                                                            pair.bbl_gyro_corr.is_some()
+                                                                || pair.log_gyro_corr.is_some()
+                                                        }
+                                                    };
+                                                    if has_gyro_lock {
+                                                        badge(
+                                                            ui,
+                                                            "陀螺仪锁定",
+                                                            ACCENT_GREEN,
+                                                            ACCENT_GREEN_BG,
+                                                        );
+                                                    } else if is_conf {
                                                         badge(
                                                             ui,
                                                             "已匹配",
@@ -1559,12 +2735,11 @@ impl FpvAudioMuxApp {
                                                             {
                                                                 pair.bbl = None;
                                                                 pair.bbl_confident = false;
-                                                                if pair.log.is_none()
-                                                                    || self.config.route_mode
-                                                                        == RouteMode::Bbl
-                                                                {
-                                                                    pair.checked = false;
-                                                                }
+                                                                pair.bbl_gyro_corr = None;
+                                                                sync_pair_checked_for_route(
+                                                                    pair,
+                                                                    self.config.route_mode,
+                                                                );
                                                                 if is_preview_sel
                                                                     && self.preview_output.is_some()
                                                                 {
@@ -1593,7 +2768,11 @@ impl FpvAudioMuxApp {
                                                                 {
                                                                     pair.bbl = Some(b.clone());
                                                                     pair.bbl_confident = true;
-                                                                    pair.checked = true;
+                                                                    pair.bbl_gyro_corr = None;
+                                                                    sync_pair_checked_for_route(
+                                                                        pair,
+                                                                        self.config.route_mode,
+                                                                    );
                                                                     if is_preview_sel
                                                                         && self
                                                                             .preview_output
@@ -1624,12 +2803,11 @@ impl FpvAudioMuxApp {
                                                             {
                                                                 pair.log = None;
                                                                 pair.log_confident = false;
-                                                                if pair.bbl.is_none()
-                                                                    || self.config.route_mode
-                                                                        == RouteMode::Log
-                                                                {
-                                                                    pair.checked = false;
-                                                                }
+                                                                pair.log_gyro_corr = None;
+                                                                sync_pair_checked_for_route(
+                                                                    pair,
+                                                                    self.config.route_mode,
+                                                                );
                                                                 if is_preview_sel
                                                                     && self.preview_output.is_some()
                                                                 {
@@ -1658,7 +2836,11 @@ impl FpvAudioMuxApp {
                                                                 {
                                                                     pair.log = Some(l.clone());
                                                                     pair.log_confident = true;
-                                                                    pair.checked = true;
+                                                                    pair.log_gyro_corr = None;
+                                                                    sync_pair_checked_for_route(
+                                                                        pair,
+                                                                        self.config.route_mode,
+                                                                    );
                                                                     if is_preview_sel
                                                                         && self
                                                                             .preview_output
@@ -1927,7 +3109,10 @@ impl FpvAudioMuxApp {
     fn render_preview_player(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         subcard_frame().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let can_preview = !self.preview_in_flight && !self.job_running;
+                let can_preview = !self.preview_in_flight
+                    && !self.job_running
+                    && !self.single_match_running
+                    && !self.batch_gyro_running;
 
                 // Play/Pause button when a track is loaded
                 if self.player.has_track() {
@@ -2604,7 +3789,10 @@ impl FpvAudioMuxApp {
                 })
                 .stroke(Stroke::new(1.2, ACCENT_SKY));
 
-                let can_start_job = !self.job_running && !self.preview_in_flight;
+                let can_start_job = !self.job_running
+                    && !self.preview_in_flight
+                    && !self.single_match_running
+                    && !self.batch_gyro_running;
                 if ui.add_enabled(can_start_job, primary_btn).clicked() {
                     self.start_pipeline_job(ctx);
                 }
@@ -2852,7 +4040,7 @@ impl FpvAudioMuxApp {
         painter.text(
             screen.center(),
             egui::Align2::CENTER_CENTER,
-            "松手即可载入 DJI 原片 / .bbl / .log / 整个素材目录",
+            "松手即可载入 DJI 原片 / 日志文件 / 视频或纯日志文件夹（智能识别）",
             egui::FontId::proportional(20.0),
             Color32::WHITE,
         );
@@ -2960,19 +4148,26 @@ impl eframe::App for FpvAudioMuxApp {
             });
 
         // On-demand FC Blackbox modal (zero hardware probe unless user opens it)
-        let def_dir = if !self.batch_folder.trim().is_empty() {
-            Some(self.batch_folder.clone())
-        } else {
-            self.config.last_fc_export_dir.clone()
-        };
-        let fc_act = self.fc_modal.show(&ctx, def_dir.as_deref());
+        let def_dir = self.best_dir_for_bbl_dialog();
+        let fc_act = self
+            .fc_modal
+            .show(&ctx, def_dir.as_deref().and_then(|p| p.to_str()));
         if let Some(dest) = fc_act.exported_dest_dir {
             let dest_str = dest.to_string_lossy().to_string();
             self.config.last_fc_export_dir = Some(dest_str.clone());
             self.save_config_quietly();
-            // Automatically refresh batch pairing when exported to the active batch folder
-            if !self.batch_folder.trim().is_empty()
-                && paths_equal_ci(Path::new(&self.batch_folder), &dest)
+            // Automatically refresh batch pairing when exported to the active BBL (or video) folder
+            let active_bbl_dir = if !self.batch_bbl_folder.trim().is_empty() {
+                Some(Path::new(self.batch_bbl_folder.trim()))
+            } else if !self.batch_folder.trim().is_empty() {
+                Some(Path::new(self.batch_folder.trim()))
+            } else {
+                None
+            };
+            if let Some(eff) = active_bbl_dir
+                && paths_equal_ci(eff, &dest)
+                && !self.batch_folder.trim().is_empty()
+                && Path::new(self.batch_folder.trim()).is_dir()
             {
                 self.start_batch_scan(&ctx);
                 self.toast = Some((
@@ -2984,6 +4179,190 @@ impl eframe::App for FpvAudioMuxApp {
 
         self.render_drag_overlay(&ctx);
     }
+}
+
+struct SingleMatchSlot<'a, T> {
+    target: &'a mut Option<T>,
+    candidates: &'a mut Vec<SingleGyroCandidate<T>>,
+    badge: &'a mut Option<String>,
+    open: &'a mut bool,
+    preview_stale: &'a mut bool,
+    has_preview: bool,
+    toast: &'a mut Option<(Color32, String)>,
+}
+
+fn apply_single_match_result<T: Clone>(
+    kind_label: &str,
+    ext_hint: &str,
+    result: Result<SingleGyroMatchResult<T>, String>,
+    slot: SingleMatchSlot<'_, T>,
+    get_name: impl Fn(&T) -> &str,
+) {
+    match result {
+        Ok(res) => {
+            if res.cancelled {
+                *slot.toast = Some((ACCENT_AMBER, format!("已取消 {kind_label} 自动查找")));
+            } else if res.total_scanned == 0 {
+                *slot.toast = Some((
+                    ACCENT_AMBER,
+                    format!("在目录 {} 中未找到有效的 {ext_hint} 文件", res.dir),
+                ));
+            } else {
+                *slot.candidates = res.candidates;
+                if slot.candidates.is_empty() {
+                    *slot.toast = Some((
+                        ACCENT_AMBER,
+                        format!(
+                            "已扫描 {} 个 {kind_label} 文件，但均无法解析或缺少有效姿态数据",
+                            res.total_scanned
+                        ),
+                    ));
+                } else if res.auto_fill
+                    && let Some(best) = res.best_idx.and_then(|i| slot.candidates.get(i)).cloned()
+                {
+                    let name = get_name(&best.meta).to_string();
+                    *slot.target = Some(best.meta);
+                    *slot.badge = Some(format!("陀螺仪锁定 r={:.3}", best.score.correlation));
+                    *slot.open = res.ambiguous_warning.is_some();
+                    if slot.has_preview {
+                        *slot.preview_stale = true;
+                    }
+                    if let Some(warn) = res.ambiguous_warning {
+                        *slot.toast = Some((ACCENT_AMBER, warn));
+                    } else {
+                        *slot.toast = Some((
+                            ACCENT_GREEN,
+                            format!(
+                                "已自动匹配 {kind_label}：{name} (相关性 r={:.3}，偏移 {:+.0}ms)",
+                                best.score.correlation,
+                                best.score.offset_s * 1000.0
+                            ),
+                        ));
+                    }
+                } else {
+                    *slot.open = true;
+                    let msg = res.ambiguous_warning.unwrap_or_else(|| {
+                        format!(
+                            "未找到达到门槛的 {kind_label} 匹配，请展开下方候选结果查看得分与原因"
+                        )
+                    });
+                    *slot.toast = Some((ACCENT_AMBER, msg));
+                }
+            }
+        }
+        Err(e) => {
+            *slot.toast = Some((ACCENT_RED, format!("自动查找 {kind_label} 失败: {e}")));
+        }
+    }
+}
+
+fn sync_pair_checked_for_route(pair: &mut BatchPair, mode: RouteMode) {
+    pair.checked = match mode {
+        RouteMode::Bbl => pair.bbl_confident,
+        RouteMode::Log => pair.log_confident,
+        RouteMode::Both => pair.bbl_confident || pair.log_confident,
+    };
+}
+
+fn rebuild_batch_pair_note(
+    pair: &mut BatchPair,
+    bbl_note_override: Option<&str>,
+    log_note_override: Option<&str>,
+) {
+    let mut parts = Vec::new();
+    if pair.video.is_merged {
+        parts.push(format!("自动合并 {} 段", pair.video.segments.len()));
+    }
+    if let Some(bn) = bbl_note_override {
+        parts.push(bn.to_string());
+    } else if let Some(r) = pair.bbl_gyro_corr {
+        parts.push(format!("BBL 陀螺仪锁定 r={r:.3}"));
+    } else if let Some(ref b) = pair.bbl {
+        parts.push(format!("BBL 已匹配 ({})", b.name));
+    }
+
+    if let Some(ln) = log_note_override {
+        parts.push(ln.to_string());
+    } else if let Some(r) = pair.log_gyro_corr {
+        parts.push(format!("LOG 陀螺仪锁定 r={r:.3}"));
+    } else if let Some(ref l) = pair.log {
+        parts.push(format!("LOG 已匹配 ({})", l.name));
+    }
+
+    pair.note = if parts.is_empty() {
+        "未匹配到有效日志".to_string()
+    } else {
+        parts.join(" · ")
+    };
+}
+
+fn render_single_candidate_picker<'a, T>(
+    ui: &mut egui::Ui,
+    title: &str,
+    open: &mut bool,
+    candidates: &'a [SingleGyroCandidate<T>],
+    selected_path: Option<&str>,
+    item_info: impl Fn(&'a T) -> (&'a str, Option<f64>, &'a str),
+) -> Option<usize> {
+    let arrow = if *open { "▼" } else { "▶" };
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new(format!("{arrow} {title} ({})", candidates.len()))
+                    .color(TEXT_SECONDARY)
+                    .size(11.5),
+            )
+            .frame(false),
+        )
+        .clicked()
+    {
+        *open = !*open;
+    }
+    if !*open {
+        return None;
+    }
+    let mut picked = None;
+    Frame::new()
+        .fill(BG_INPUT)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            for (idx, c) in candidates.iter().enumerate() {
+                let (name, dur_s, path) = item_info(&c.meta);
+                let is_sel =
+                    selected_path.is_some_and(|sp| paths_equal_ci(Path::new(sp), Path::new(path)));
+                let dur_str = dur_s.map(format_duration).unwrap_or_else(|| "?".into());
+                let score_txt = if c.score.passed_gate {
+                    format!(
+                        "r={:.3} · 偏移 {:+.0}ms · 覆盖 {:.0}%",
+                        c.score.correlation,
+                        c.score.offset_s * 1000.0,
+                        c.score.valid_coverage * 100.0
+                    )
+                } else {
+                    c.score
+                        .reject_reason
+                        .clone()
+                        .unwrap_or_else(|| format!("r={:.3} 未过门槛", c.score.correlation))
+                };
+                let label = format!("{name} ({dur_str}) · {score_txt}");
+                let col = if is_sel {
+                    ACCENT_SKY
+                } else if c.score.passed_gate {
+                    ACCENT_GREEN
+                } else {
+                    TEXT_MUTED
+                };
+                if ui
+                    .selectable_label(is_sel, RichText::new(label).color(col).size(11.5))
+                    .clicked()
+                {
+                    picked = Some(idx);
+                }
+            }
+        });
+    picked
 }
 
 fn short_style_tagline(style: SoundStyleId) -> &'static str {
@@ -3171,12 +4550,33 @@ mod tests {
             single_bbl: None,
             single_log: None,
             single_external_wav: None,
+            single_match_id: 0,
+            single_match_running: false,
+            single_match_cancel: Arc::new(AtomicBool::new(false)),
+            single_match_rx: None,
+            single_match_progress: 0.0,
+            single_match_stage: String::new(),
+            single_bbl_candidates: Vec::new(),
+            single_log_candidates: Vec::new(),
+            single_bbl_match_badge: None,
+            single_log_match_badge: None,
+            single_bbl_candidates_open: false,
+            single_log_candidates_open: false,
             batch_folder: String::new(),
+            batch_bbl_folder: String::new(),
+            batch_log_folder: String::new(),
             batch_scan: None,
             batch_scan_id: 0,
             batch_scanning: false,
             batch_scan_rx: None,
             batch_preview_idx: 0,
+            batch_gyro_id: 0,
+            batch_gyro_scan_gen: 0,
+            batch_gyro_running: false,
+            batch_gyro_cancel: Arc::new(AtomicBool::new(false)),
+            batch_gyro_rx: None,
+            batch_gyro_progress: 0.0,
+            batch_gyro_stage: String::new(),
             preview_req_id: 0,
             preview_in_flight: false,
             preview_rx: None,
@@ -3680,5 +5080,462 @@ mod tests {
                 && gf_rect.left() >= viewport_rect.left(),
             "action buttons overflowed or overlapped at 840px: gf={gf_rect:?}, folder={folder_rect:?}"
         );
+    }
+
+    fn make_dummy_video_info(name: &str, dur_s: f64) -> VideoInfo {
+        VideoInfo {
+            path: format!(r"H:\test\{name}"),
+            name: name.to_string(),
+            size: 1000,
+            duration_s: dur_s,
+            width: 3840,
+            height: 2880,
+            codec: "hevc".into(),
+            fps: 59.94,
+            has_djmd: true,
+            has_audio: false,
+            start_ts: 100.0,
+        }
+    }
+
+    fn make_dummy_bbl_meta(name: &str, dur_s: f64) -> BblQuickMeta {
+        BblQuickMeta {
+            path: format!(r"H:\bbl\{name}"),
+            name: name.to_string(),
+            size: 40_000,
+            valid: true,
+            start_ts: 100.0,
+            has_header_ts: false,
+            start_time_str: String::new(),
+            duration_s: Some(dur_s),
+            reason: String::new(),
+        }
+    }
+
+    fn make_dummy_log_meta(name: &str, dur_s: f64) -> FlylogQuickMeta {
+        FlylogQuickMeta {
+            path: format!(r"H:\log\{name}"),
+            name: name.to_string(),
+            size: 15_000,
+            valid: true,
+            start_ts: 100.0,
+            duration_s: Some(dur_s),
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn headless_egui_840px_batch_dynamic_dirs_and_single_auto_find_fit() {
+        use fpv_core::gyro_match::GyroMatchScore;
+
+        let viewport_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(840.0, 680.0));
+
+        // 1) Batch mode across Bbl / Log / Both with separated directories & gyro toolbar
+        for route in [RouteMode::Bbl, RouteMode::Log, RouteMode::Both] {
+            let ctx = egui::Context::default();
+            let mut app = make_test_app();
+            app.mode = AppMode::Batch;
+            app.config.route_mode = route;
+            app.batch_folder = r"H:\sd_card\DCIM".into();
+            app.batch_bbl_folder = r"H:\fc_bbl".into();
+            app.batch_log_folder = r"F:\LOGS".into();
+            app.batch_scan = Some(FolderScanResult {
+                folder: app.batch_folder.clone(),
+                bbl_folder: Some(app.batch_bbl_folder.clone()),
+                log_folder: Some(app.batch_log_folder.clone()),
+                pairs: vec![BatchPair {
+                    video: build_video_group(vec![make_dummy_video_info(
+                        "DJI_20261229120000_0001_D_very_long_name_for_840px_check.MP4",
+                        45.0,
+                    )]),
+                    bbl: None,
+                    log: None,
+                    bbl_confident: false,
+                    log_confident: false,
+                    bbl_gyro_corr: None,
+                    log_gyro_corr: None,
+                    checked: false,
+                    note: "待核对".into(),
+                }],
+                all_videos: vec![],
+                all_bbls: vec![],
+                all_logs: vec![],
+                skipped: SkippedSummary {
+                    videos: vec![],
+                    bbls: vec![],
+                    logs: vec![],
+                },
+            });
+
+            let mut items = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(viewport_rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ui_ctx = ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.render_step1_batch(ui, &ui_ctx);
+                });
+            });
+            for clipped in &out.shapes {
+                collect_shape_text_rects(&clipped.shape, &mut items);
+            }
+            out.textures_delta.clear();
+
+            assert!(
+                items.iter().any(|(t, _)| t.contains("视频目录")),
+                "missing video dir row for {route:?}"
+            );
+            let has_bbl_row = items.iter().any(|(t, _)| t.contains("BBL 目录"));
+            let has_log_row = items.iter().any(|(t, _)| t.contains("LOG 目录"));
+            assert_eq!(
+                has_bbl_row,
+                matches!(route, RouteMode::Bbl | RouteMode::Both)
+            );
+            assert_eq!(
+                has_log_row,
+                matches!(route, RouteMode::Log | RouteMode::Both)
+            );
+
+            for (txt, r) in &items {
+                if txt.contains("扫描并配对")
+                    || txt.contains("浏览目录")
+                    || txt.contains("陀螺仪精配未确定项")
+                    || txt.contains("全量陀螺仪核验")
+                {
+                    assert!(
+                        r.left() >= viewport_rect.left() && r.right() <= viewport_rect.right(),
+                        "batch button '{txt}' overflowed 840px in {route:?}: {r:?}"
+                    );
+                }
+            }
+        }
+
+        // 2) Single mode in Both route with long filenames + "从目录自动找" + candidate picker open
+        let ctx = egui::Context::default();
+        let mut app = make_test_app();
+        app.mode = AppMode::Single;
+        app.config.route_mode = RouteMode::Both;
+        app.single_videos = vec![make_dummy_video_info("DJI_0013.MP4", 45.0)];
+        app.single_bbl = Some(make_dummy_bbl_meta(
+            "btfl_003_very_long_export_filename_20261229.bbl",
+            45.2,
+        ));
+        app.single_bbl_match_badge = Some("陀螺仪锁定 r=0.996".into());
+        app.single_bbl_candidates_open = true;
+        app.single_bbl_candidates = vec![SingleGyroCandidate {
+            meta: make_dummy_bbl_meta("btfl_003_very_long_export_filename_20261229.bbl", 45.2),
+            score: GyroMatchScore {
+                correlation: 0.996,
+                offset_s: 0.684,
+                valid_coverage: 1.0,
+                passed_gate: true,
+                reject_reason: None,
+            },
+        }];
+
+        let mut items = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(viewport_rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let ui_ctx = ui.ctx().clone();
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.render_step1_single(ui, &ui_ctx);
+            });
+        });
+        for clipped in &out.shapes {
+            collect_shape_text_rects(&clipped.shape, &mut items);
+        }
+        out.textures_delta.clear();
+
+        let auto_btns: Vec<Rect> = items
+            .iter()
+            .filter(|(t, _)| t == "从目录自动找")
+            .map(|(_, r)| *r)
+            .collect();
+        assert_eq!(
+            auto_btns.len(),
+            2,
+            "expected 2 auto-find buttons in Both mode"
+        );
+        for r in auto_btns {
+            assert!(
+                r.left() >= viewport_rect.left() && r.right() <= viewport_rect.right(),
+                "single auto-find button overflowed 840px: {r:?}"
+            );
+        }
+    }
+
+    fn write_min_valid_bbl_for_gui_test(path: &Path) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let mut raw =
+            Vec::from("H Product:Blackbox flight data recorder\nH Data version:2\n".as_bytes());
+        raw.resize(22_000, b'P');
+        std::fs::write(path, raw).unwrap();
+    }
+
+    fn write_min_valid_o4_mp4_for_gui_test(path: &Path) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let pack = |typ: &[u8; 4], pl: &[u8]| -> Vec<u8> {
+            let sz = (pl.len() + 8) as u32;
+            let mut v = Vec::with_capacity(sz as usize);
+            v.extend_from_slice(&sz.to_be_bytes());
+            v.extend_from_slice(typ);
+            v.extend_from_slice(pl);
+            v
+        };
+        let ftyp = pack(b"ftyp", b"isom\0\0\x02\0isommp41");
+        let mdat = pack(b"mdat", &[0xA5u8; 32]);
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&60_000u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        mvhd[96..100].copy_from_slice(&3u32.to_be_bytes());
+
+        let make_trak = |tid: u32, hdlr: &[u8; 4], fcc: &[u8; 4]| -> Vec<u8> {
+            let mut tkhd = vec![0u8; 84];
+            tkhd[12..16].copy_from_slice(&tid.to_be_bytes());
+            let mut mdhd = vec![0u8; 24];
+            mdhd[12..16].copy_from_slice(&60_000u32.to_be_bytes());
+            mdhd[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+            let mut hdlr_pl = vec![0u8; 25];
+            hdlr_pl[8..12].copy_from_slice(hdlr);
+            let elen = if hdlr == b"vide" { 44usize } else { 16usize };
+            let mut stsd = vec![0u8; 8 + elen];
+            stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+            stsd[8..12].copy_from_slice(&(elen as u32).to_be_bytes());
+            stsd[12..16].copy_from_slice(fcc);
+            let stts = vec![0u8; 16];
+            let stbl = pack(
+                b"stbl",
+                &[pack(b"stsd", &stsd), pack(b"stts", &stts)].concat(),
+            );
+            let minf = pack(b"minf", &stbl);
+            let mdia = pack(
+                b"mdia",
+                &[pack(b"mdhd", &mdhd), pack(b"hdlr", &hdlr_pl), minf].concat(),
+            );
+            pack(b"trak", &[pack(b"tkhd", &tkhd), mdia].concat())
+        };
+        let moov = pack(
+            b"moov",
+            &[
+                pack(b"mvhd", &mvhd),
+                make_trak(1, b"vide", b"hvc1"),
+                make_trak(2, b"meta", b"djmd"),
+            ]
+            .concat(),
+        );
+        std::fs::write(path, [ftyp, mdat, moov].concat()).unwrap();
+    }
+
+    #[test]
+    fn smart_drop_routes_pure_log_dir_by_mode_and_dual_dirs() {
+        let root = std::env::temp_dir().join(format!("fpv_gui_smart_drop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let vid_dir = root.join("videos");
+        let bbl_dir = root.join("bbls");
+        write_min_valid_o4_mp4_for_gui_test(&vid_dir.join("DJI_0001.MP4"));
+        write_min_valid_bbl_for_gui_test(&bbl_dir.join("btfl_001.bbl"));
+
+        let ctx = egui::Context::default();
+
+        // 1) Single mode already has a video + drop pure BBL dir -> stays Single & starts match
+        let mut app = make_test_app();
+        app.mode = AppMode::Single;
+        app.config.route_mode = RouteMode::Bbl;
+        app.single_videos = vec![make_dummy_video_info("DJI_0001.MP4", 30.0)];
+        app.ingest_dropped_paths(std::slice::from_ref(&bbl_dir), &ctx);
+        assert_eq!(app.mode, AppMode::Single);
+        assert!(app.single_match_running);
+        app.single_match_cancel.store(true, Ordering::Relaxed);
+
+        // 2) Batch mode already has video dir + drop pure BBL dir -> keeps batch_folder & sets batch_bbl_folder
+        let mut app_b = make_test_app();
+        app_b.mode = AppMode::Batch;
+        app_b.batch_folder = vid_dir.to_string_lossy().to_string();
+        app_b.ingest_dropped_paths(std::slice::from_ref(&bbl_dir), &ctx);
+        assert_eq!(app_b.mode, AppMode::Batch);
+        assert_eq!(app_b.batch_folder, vid_dir.to_string_lossy().to_string());
+        assert_eq!(
+            app_b.batch_bbl_folder,
+            bbl_dir.to_string_lossy().to_string()
+        );
+
+        // 3) Dropping video dir + pure BBL dir together populates BOTH fields
+        let mut app_dual = make_test_app();
+        app_dual.ingest_dropped_paths(&[vid_dir.clone(), bbl_dir.clone()], &ctx);
+        assert_eq!(app_dual.mode, AppMode::Batch);
+        assert_eq!(app_dual.batch_folder, vid_dir.to_string_lossy().to_string());
+        assert_eq!(
+            app_dual.batch_bbl_folder,
+            bbl_dir.to_string_lossy().to_string()
+        );
+
+        // Drain spawned background workers cleanly before deleting temp directories on Windows
+        let drain_app = |a: &mut FpvAudioMuxApp| {
+            for _ in 0..100 {
+                a.poll_background_workers();
+                if !a.single_match_running && !a.batch_scanning {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        drain_app(&mut app);
+        drain_app(&mut app_b);
+        drain_app(&mut app_dual);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_async_scan_gyro_and_single_match_results_are_dropped() {
+        use fpv_core::gyro_match::BatchGyroPairUpdate;
+
+        let mut app = make_test_app();
+        app.mode = AppMode::Batch;
+        app.batch_scan_id = 10;
+        app.batch_gyro_id = 20;
+        app.batch_gyro_scan_gen = 10;
+        app.batch_scan = Some(FolderScanResult {
+            folder: r"H:\cur".into(),
+            bbl_folder: None,
+            log_folder: None,
+            pairs: vec![BatchPair {
+                video: build_video_group(vec![make_dummy_video_info("cur.MP4", 30.0)]),
+                bbl: None,
+                log: None,
+                bbl_confident: false,
+                log_confident: false,
+                bbl_gyro_corr: None,
+                log_gyro_corr: None,
+                checked: false,
+                note: "初始".into(),
+            }],
+            all_videos: vec![],
+            all_bbls: vec![],
+            all_logs: vec![],
+            skipped: SkippedSummary {
+                videos: vec![],
+                bbls: vec![],
+                logs: vec![],
+            },
+        });
+
+        // Stale scan req_id = 9 != 10 must be ignored
+        let (s_tx, s_rx) = mpsc::channel();
+        app.batch_scan_rx = Some(s_rx);
+        s_tx.send(ScanBgMsg::Done {
+            req_id: 9,
+            result: Ok(FolderScanResult {
+                folder: r"H:\old".into(),
+                bbl_folder: None,
+                log_folder: None,
+                pairs: vec![],
+                all_videos: vec![],
+                all_bbls: vec![],
+                all_logs: vec![],
+                skipped: SkippedSummary {
+                    videos: vec![],
+                    bbls: vec![],
+                    logs: vec![],
+                },
+            }),
+        })
+        .unwrap();
+
+        // Stale batch gyro with wrong req_id OR wrong scan_gen must be ignored
+        let (g_tx, g_rx) = mpsc::channel();
+        app.batch_gyro_rx = Some(g_rx);
+        g_tx.send(BatchGyroBgMsg::Done {
+            req_id: 19,
+            scan_gen: 10,
+            full_verify: false,
+            result: Ok(BatchGyroRefineResult {
+                updates: vec![BatchGyroPairUpdate {
+                    pair_idx: 0,
+                    bbl_updated: true,
+                    bbl: Some(make_dummy_bbl_meta("stale.bbl", 30.0)),
+                    bbl_corr: Some(0.99),
+                    bbl_offset_ms: Some(10.0),
+                    bbl_note: Some("stale".into()),
+                    log_updated: false,
+                    log: None,
+                    log_corr: None,
+                    log_offset_ms: None,
+                    log_note: None,
+                }],
+                processed_videos: 1,
+                locked_count: 1,
+                still_unmatched_count: 0,
+                cancelled: false,
+            }),
+        })
+        .unwrap();
+        g_tx.send(BatchGyroBgMsg::Done {
+            req_id: 20,
+            scan_gen: 9, // outdated scan generation
+            full_verify: false,
+            result: Ok(BatchGyroRefineResult {
+                updates: vec![BatchGyroPairUpdate {
+                    pair_idx: 0,
+                    bbl_updated: true,
+                    bbl: Some(make_dummy_bbl_meta("stale_gen.bbl", 30.0)),
+                    bbl_corr: Some(0.99),
+                    bbl_offset_ms: Some(10.0),
+                    bbl_note: Some("stale_gen".into()),
+                    log_updated: false,
+                    log: None,
+                    log_corr: None,
+                    log_offset_ms: None,
+                    log_note: None,
+                }],
+                processed_videos: 1,
+                locked_count: 1,
+                still_unmatched_count: 0,
+                cancelled: false,
+            }),
+        })
+        .unwrap();
+
+        // Stale single match req_id = 4 != 5 must be ignored
+        app.single_match_id = 5;
+        let (m_tx, m_rx) = mpsc::channel();
+        app.single_match_rx = Some(m_rx);
+        m_tx.send(SingleMatchBgMsg::DoneLog {
+            req_id: 4,
+            result: Ok(SingleGyroMatchResult {
+                dir: r"H:\old".into(),
+                total_scanned: 1,
+                best_idx: Some(0),
+                auto_fill: true,
+                ambiguous_warning: None,
+                candidates: vec![SingleGyroCandidate {
+                    meta: make_dummy_log_meta("stale.log", 30.0),
+                    score: fpv_core::gyro_match::GyroMatchScore {
+                        correlation: 0.99,
+                        offset_s: 0.1,
+                        valid_coverage: 1.0,
+                        passed_gate: true,
+                        reject_reason: None,
+                    },
+                }],
+                cancelled: false,
+            }),
+        })
+        .unwrap();
+
+        app.poll_background_workers();
+
+        assert_eq!(app.batch_scan.as_ref().unwrap().folder, r"H:\cur");
+        assert!(app.batch_scan.as_ref().unwrap().pairs[0].bbl.is_none());
+        assert!(app.single_log.is_none());
     }
 }
