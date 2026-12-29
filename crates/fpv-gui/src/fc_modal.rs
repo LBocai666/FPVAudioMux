@@ -95,6 +95,24 @@ impl FcModalState {
         self.erase_drawer_open = false;
     }
 
+    /// Pure in-memory status dot color for the top-bar FC button (NEVER probes hardware).
+    pub fn status_dot_color(&self) -> Color32 {
+        match &self.status {
+            FcStatus::Idle { .. } => crate::theme::TX_3,
+            FcStatus::FcConnected { fc, .. } => {
+                if fc.armed {
+                    crate::theme::ERR
+                } else {
+                    crate::theme::OK
+                }
+            }
+            FcStatus::MscMounted { .. } => crate::theme::INFO,
+            FcStatus::Busy { .. } | FcStatus::Erasing { .. } => crate::theme::WARN,
+            FcStatus::EraseDone { .. } => crate::theme::OK,
+            FcStatus::EraseError { .. } => crate::theme::ERR,
+        }
+    }
+
     fn ensure_manager(&mut self) {
         if self.manager.is_none() {
             #[cfg(windows)]
