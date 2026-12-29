@@ -41,6 +41,8 @@ pub struct AppConfig {
     pub keep_versions: bool,
     pub response_comp_ms: f64,
     pub last_folder: Option<String>,
+    pub last_bbl_dir: Option<String>,
+    pub last_log_dir: Option<String>,
     pub last_fc_export_dir: Option<String>,
     pub last_output_dir: Option<String>,
 }
@@ -59,6 +61,8 @@ impl Default for AppConfig {
             keep_versions: false,
             response_comp_ms: DEFAULT_RESPONSE_COMP_MS,
             last_folder: None,
+            last_bbl_dir: None,
+            last_log_dir: None,
             last_fc_export_dir: None,
             last_output_dir: None,
         }
@@ -351,5 +355,33 @@ mod tests {
         assert_eq!(cfg.tuning.loudness_db, -5.0);
         assert!(cfg.delete_custom_preset(&cp1.id));
         assert!(cfg.custom_presets.is_empty());
+    }
+
+    #[test]
+    fn backward_compatible_json_and_dir_fields_roundtrip() {
+        let path = temp_cfg_path("compat_dirs");
+        // Legacy config.json without last_bbl_dir / last_log_dir loads cleanly
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"version":1,"route_mode":"bbl","last_folder":"H:\\videos"}"#,
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from_path(&path);
+        assert_eq!(loaded.last_folder.as_deref(), Some(r"H:\videos"));
+        assert_eq!(loaded.last_bbl_dir, None);
+        assert_eq!(loaded.last_log_dir, None);
+
+        // Saving and reloading preserves last_bbl_dir / last_log_dir
+        let mut updated = loaded;
+        updated.last_bbl_dir = Some(r"H:\bbls".into());
+        updated.last_log_dir = Some(r"F:\LOGS".into());
+        updated.save_to_path(&path).unwrap();
+
+        let reloaded = AppConfig::load_from_path(&path);
+        assert_eq!(reloaded.last_bbl_dir.as_deref(), Some(r"H:\bbls"));
+        assert_eq!(reloaded.last_log_dir.as_deref(), Some(r"F:\LOGS"));
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

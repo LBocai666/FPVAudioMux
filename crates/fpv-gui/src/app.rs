@@ -433,6 +433,8 @@ impl FpvAudioMuxApp {
                 log: if k == 0 { old_pair.log.clone() } else { None },
                 bbl_confident: k == 0 && old_pair.bbl_confident,
                 log_confident: k == 0 && old_pair.log_confident,
+                bbl_gyro_corr: if k == 0 { old_pair.bbl_gyro_corr } else { None },
+                log_gyro_corr: if k == 0 { old_pair.log_gyro_corr } else { None },
                 checked: k == 0 && old_pair.checked,
                 note: "已手动拆分为独立分段".into(),
             });
@@ -3271,6 +3273,8 @@ mod tests {
         let mut app = make_test_app();
         app.batch_scan = Some(FolderScanResult {
             folder: r"H:\test".into(),
+            bbl_folder: None,
+            log_folder: None,
             pairs: vec![
                 BatchPair {
                     video: build_video_group(vec![make_vi("seg1.MP4"), make_vi("seg2.MP4")]),
@@ -3278,6 +3282,8 @@ mod tests {
                     log: None,
                     bbl_confident: false,
                     log_confident: false,
+                    bbl_gyro_corr: None,
+                    log_gyro_corr: None,
                     checked: false,
                     note: String::new(),
                 },
@@ -3287,6 +3293,8 @@ mod tests {
                     log: None,
                     bbl_confident: false,
                     log_confident: false,
+                    bbl_gyro_corr: None,
+                    log_gyro_corr: None,
                     checked: false,
                     note: String::new(),
                 },

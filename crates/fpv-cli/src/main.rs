@@ -28,7 +28,13 @@ enum Commands {
     /// Align EdgeTX .log against 1 or more DJI O4 MP4 segments
     AlignLog { log: PathBuf, mp4s: Vec<PathBuf> },
     /// Scan a footage folder, auto-group DJI 4GB splits, and pair with logs
-    PairFolder { folder: PathBuf },
+    PairFolder {
+        folder: PathBuf,
+        #[arg(long)]
+        bbl_dir: Option<PathBuf>,
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+    },
     /// Encode a 16-bit PCM WAV into a standalone pure-Rust ALAC MP4
     EncodeAlac { wav: PathBuf, out_mp4: PathBuf },
     /// Mux a 16-bit PCM WAV into 1 or more DJI O4 MP4s via pure-Rust ALAC + box muxer
@@ -244,8 +250,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
-        Commands::PairFolder { folder } => {
-            let res = fpv_core::pairing::scan_folder_and_pair(&folder)?;
+        Commands::PairFolder {
+            folder,
+            bbl_dir,
+            log_dir,
+        } => {
+            let res = fpv_core::pairing::scan_dirs_and_pair(
+                &folder,
+                bbl_dir.as_deref(),
+                log_dir.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::AlignBbl { bbl, mp4s } => {
