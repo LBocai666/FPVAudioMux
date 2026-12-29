@@ -6,6 +6,7 @@ pub mod config;
 pub mod dsp;
 pub mod error;
 pub mod flylog;
+pub mod gyro_match;
 pub mod mp4_mux;
 pub mod mp4_probe;
 pub mod o4_imu;
