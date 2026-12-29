@@ -1015,7 +1015,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "fpv-cli"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clap",
  "fpv-core",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "fpv-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "alac-encoder",
  "chrono",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "fpv-fc"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "fpv-core",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "fpv-gui"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "eframe",
  "fpv-core",
