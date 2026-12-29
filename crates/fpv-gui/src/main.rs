@@ -3,7 +3,9 @@
 mod app;
 mod audio_player;
 mod fc_modal;
+mod helpers;
 mod theme;
+mod widgets;
 
 use std::sync::Arc;
 
